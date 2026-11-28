@@ -1,0 +1,12 @@
+{
+  "app_id": "inkcrypto",
+  "display_name": "InkCrypto",
+  "version": "0.1.0",
+  "author": "Cody / InkCrypto",
+  "description": "Crypto market dashboard for Xteink X4 Pro",
+  "entry": "index.lua",
+  "api": "2.26",
+  "permissions": [
+    "net"
+  ]
+}
