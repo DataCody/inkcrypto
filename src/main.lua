@@ -1,0 +1,282 @@
+-- main.lua
+-- InkCrypto 0.1.0: crypto market dashboard for Xteink X4 Pro (XTOS Licorice InkApps).
+-- Manifest API 2.26 (firmware build 26111201+).
+--
+-- This file owns the app state, the refresh schedule and the host lifecycle hooks
+-- (on_load / on_draw / on_input / on_tick / on_leave). Everything else lives in modules:
+--   api        HTTP + remote endpoints, retry backoff, freshness flags
+--   market     price parsing / formatting
+--   indicators global stats + Fear & Greed parsing, local calculations
+--   storage    cache, preferences, CoinGecko key
+--   renderer   drawing and footer hit-testing
+--
+-- Data sources ("source" = key of SOURCES below):
+--   market  Binance (market-data-only)  BTC/ETH/SOL vs USDT 24h tickers   user-chosen: manual / 1 min / 5 min
+--   xmr     CoinGecko /coins/markets    XMR                               every 30 min
+--   global  CoinGecko /global           market cap, volume, BTC dominance every 30 min
+--   fng     Alternative.me              Fear & Greed                      every 1 h
+--
+-- Each source is independent: a failure marks only its own block "cached" /
+-- "unavailable" and keeps the last good data. Failed sources retry with backoff.
+-- A manual refresh (button or OK key) forces every source once, regardless of interval.
+--
+-- E-ink: the screen is redrawn only when data arrives or the user interacts.
+
+local Api = require("api")
+local Market = require("market")
+local Indicators = require("indicators")
+local Storage = require("storage")
+local Renderer = require("renderer")
+
+-- Auto-refresh choices for the Binance prices; tapping the footer button cycles them.
+-- sec = 0 disables the host tick, so only manual refreshes run.
+local REFRESH_OPTIONS = {
+  {sec = 0, label = "MANUAL"},
+  {sec = 60, label = "AUTO 1 MIN"},
+  {sec = 300, label = "AUTO 5 MIN"},
+}
+local DEFAULT_REFRESH_SEC = 60
+
+-- Ignore a forced refresh of a source that was fetched less than this long ago.
+local MANUAL_MIN_GAP_SEC = 10
+
+-- Device context handed to on_load; nil until then.
+local C
+
+local function new_source()
+  return {
+    last_ok = 0,           -- epoch seconds of the last success (persisted)
+    stamp = nil,           -- "HH:MM" of the last success (persisted)
+    last_try = 0,          -- epoch seconds of the last attempt
+    fails = 0,             -- consecutive failures
+    next_try = 0,          -- epoch seconds before which a scheduled retry is skipped
+    session_ok = false,    -- fetched successfully since the app started
+    busy = false,          -- request in flight
+  }
+end
+
+-- Everything drawn on screen.
+local state = {
+  market = {},          -- [symbol] = quote (see market.lua)
+  global_stats = {},    -- {market_cap, volume, btc_dominance}
+  sentiment = {},       -- {value, label}
+  src = {market = new_source(), xmr = new_source(), global = new_source(), fng = new_source()},
+  status = "Starting...",   -- one-line message at the bottom of the screen
+}
+
+local prefs = {refresh_sec = DEFAULT_REFRESH_SEC}
+
+-- Current epoch seconds from the device clock; 0 when unavailable.
+local function now_sec()
+  if not C then return 0 end
+  local ok, t = pcall(function() return C.clock:now() end)
+  if ok and type(t) == "table" then return tonumber(t.epoch_sec) or 0 end
+  return 0
+end
+
+-- Wall-clock "HH:MM"; nil when the clock is unavailable.
+local function clock_text()
+  local ok, t = pcall(function() return C.clock:now() end)
+  if not ok or type(t) ~= "table" then return nil end
+  return string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
+end
+
+local function invalidate()
+  if C then pcall(function() C:invalidate() end) end
+end
+
+-- Regular intervals of the slow sources, in seconds. Prices have none: they refresh
+-- on every host tick, whose period is the user's choice.
+local SLOW_INTERVAL_SEC = {xmr = 1800, global = 1800, fng = 3600}
+
+-- What each source does. fetch(done) starts the request; apply(data) stores the
+-- parsed result and returns true, or returns false and a reason.
+local SOURCES = {
+  market = {
+    fetch = function(done) Api.fetch_tickers(C, Market.BINANCE_SYMBOLS, done) end,
+    apply = function(data)
+      local quotes = Market.parse_tickers(data)
+      if next(quotes) == nil then return false, "no tickers" end
+      -- Merge rather than replace: the XMR quote comes from another source.
+      for symbol, quote in pairs(quotes) do state.market[symbol] = quote end
+      return true
+    end,
+    ok = "Prices updated", fail = "Price error: ",
+  },
+  xmr = {
+    fetch = function(done) Api.fetch_xmr(C, Storage.read_cg_key(C), done) end,
+    apply = function(data)
+      local quote = Market.parse_coingecko_market(data)
+      if not quote then return false, "no data" end
+      state.market[Market.XMR_SYMBOL] = quote
+      return true
+    end,
+    ok = "XMR updated", fail = "XMR unavailable: ",
+  },
+  global = {
+    fetch = function(done) Api.fetch_global(C, Storage.read_cg_key(C), done) end,
+    apply = function(data)
+      local parsed = Indicators.parse_global(data)
+      if not parsed then return false, "no data" end
+      state.global_stats = parsed
+      return true
+    end,
+    ok = "Market stats updated", fail = "Global stats unavailable: ",
+  },
+  fng = {
+    fetch = function(done) Api.fetch_fng(C, done) end,
+    apply = function(data)
+      local parsed = Indicators.parse_fng(data)
+      if not parsed then return false, "no data" end
+      state.sentiment = parsed
+      return true
+    end,
+    ok = "Sentiment updated", fail = "Sentiment unavailable: ",
+  },
+}
+
+-- Fetch one source now. Records success / failure on its bookkeeping and redraws.
+local function fetch(name)
+  local s, def = state.src[name], SOURCES[name]
+  if s.busy then return end
+  s.busy = true
+  s.last_try = now_sec()
+  def.fetch(function(data, err)
+    s.busy = false
+    local applied, reason = false, err
+    if data then applied, reason = def.apply(data) end
+    if applied then
+      s.fails = 0
+      s.next_try = 0
+      s.session_ok = true
+      s.last_ok = now_sec()
+      s.stamp = clock_text() or s.stamp
+      state.status = def.ok
+      Storage.save_cache(C, state)
+    else
+      s.fails = s.fails + 1
+      s.next_try = now_sec() + Api.backoff_sec(s.fails)
+      state.status = def.fail .. tostring(reason)
+    end
+    invalidate()
+  end)
+end
+
+-- Should the scheduler fetch this source on a host tick?
+local function is_due(name, now)
+  local s = state.src[name]
+  if s.busy then return false end
+  if s.last_ok == 0 then return now >= s.next_try end   -- never succeeded: keep trying, with backoff
+  if now == 0 then return name == "market" end          -- clock unavailable: only the tick-driven source can run
+  if now < s.next_try then return false end
+  if name == "market" then return true end              -- the tick itself is the interval
+  return s.fails > 0 or now - s.last_ok >= SLOW_INTERVAL_SEC[name]
+end
+
+-- Host tick: fetch whatever is due.
+local function refresh_due()
+  local now = now_sec()
+  for _, name in ipairs({"market", "xmr", "global", "fng"}) do
+    if is_due(name, now) then fetch(name) end
+  end
+end
+
+-- Manual refresh: fetch every source once, ignoring intervals and backoff.
+local function refresh_all()
+  local now = now_sec()
+  for _, name in ipairs({"market", "xmr", "global", "fng"}) do
+    local s = state.src[name]
+    if not (now > 0 and now - s.last_try < MANUAL_MIN_GAP_SEC) then fetch(name) end
+  end
+end
+
+local function refresh_option()
+  for i, opt in ipairs(REFRESH_OPTIONS) do
+    if opt.sec == prefs.refresh_sec then return i, opt end
+  end
+  return 2, REFRESH_OPTIONS[2]
+end
+
+-- Apply the chosen interval to the host tick (0 stops it).
+local function apply_tick()
+  local _, opt = refresh_option()
+  pcall(function() C:set_tick(opt.sec * 1000) end)
+end
+
+-- Footer button: manual -> 1 min -> 5 min -> manual ...
+local function cycle_refresh()
+  local i = refresh_option()
+  prefs.refresh_sec = REFRESH_OPTIONS[i % #REFRESH_OPTIONS + 1].sec
+  Storage.save_prefs(C, prefs)
+  apply_tick()
+  state.status = "Auto refresh: " .. select(2, refresh_option()).label
+end
+
+-- Freshness flag per block, for the renderer.
+local function build_view()
+  local src = state.src
+  return {
+    refresh_label = select(2, refresh_option()).label,
+    flags = {
+      market = Api.health(src.market, state.market.BTCUSDT ~= nil),
+      xmr = Api.health(src.xmr, state.market[Market.XMR_SYMBOL] ~= nil),
+      global = Api.health(src.global, state.global_stats.market_cap ~= nil),
+      fng = Api.health(src.fng, state.sentiment.value ~= nil),
+    },
+  }
+end
+
+-- Host hook: app started. Show cached data, start ticking, kick off a refresh.
+function on_load(c)
+  C = c
+  local ok, err = pcall(function()
+    Storage.load_cache(C, state)
+    local saved = Storage.load_prefs(C)
+    if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
+    apply_tick()
+    Api.hold_wifi(C)
+    refresh_due()
+  end)
+  if not ok then state.status = "Startup: " .. tostring(err) end
+end
+
+-- Host hook: periodic tick (period set by C:set_tick). Never called in manual mode.
+function on_tick(c, dt)
+  local ok, err = pcall(refresh_due)
+  if not ok then state.status = "Tick error: " .. tostring(err) end
+end
+
+-- Host hook: repaint. Falls back to a plain error screen if drawing fails.
+function on_draw(c, g)
+  if not g then return end
+  local fonts = C and C.fonts
+  local ok, err = pcall(function() Renderer.draw(g, fonts, state, build_view()) end)
+  if not ok then pcall(Renderer.draw_error, g, fonts, err) end
+end
+
+-- Host hook: touch / key events. A tap on [ REFRESH ] or the OK key forces a
+-- refresh; a tap on the left footer button cycles the auto-refresh interval.
+-- Returns true to mark the event handled.
+function on_input(c, ev)
+  local ok, err = pcall(function()
+    if type(ev) ~= "table" then return end
+    if ev.type == "pointer" and ev.phase == "up" then
+      local hit = Renderer.hit_test(tonumber(ev.x) or 0, tonumber(ev.y) or 0)
+      if hit == "refresh" then
+        refresh_all()
+      elseif hit == "interval" then
+        cycle_refresh()
+      end
+    elseif ev.type == "key" and ev.phase ~= "up" and ev.key == "ok" then
+      refresh_all()
+    end
+  end)
+  if not ok then state.status = "Input error: " .. tostring(err) end
+  pcall(function() c:invalidate() end)
+  return true
+end
+
+-- Host hook: app closing. Stop holding Wi-Fi up.
+function on_leave()
+  Api.release_wifi(C)
+end

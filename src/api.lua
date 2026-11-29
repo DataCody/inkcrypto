@@ -1,0 +1,164 @@
+-- api.lua
+-- Network layer: one generic JSON GET helper plus one function per remote endpoint.
+--
+-- Every fetch_* function takes the device context `C` and a callback
+-- `done(data, err)`: `data` is the decoded JSON table, or nil with `err` set.
+-- Parsing the payloads is left to market.lua / indicators.lua.
+
+local M = {}
+
+local USER_AGENT = "InkCrypto/0.1"
+local WIFI_KEEP_MS = 5 * 60 * 1000
+local TIMEOUT_MS = 20000
+
+local BINANCE_URL = "https://data-api.binance.vision/api/v3/ticker/24hr?symbols="
+local COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
+local COINGECKO_XMR_URL = "https://api.coingecko.com/api/v3/coins/markets"
+  .. "?vs_currency=usd&ids=monero&price_change_percentage=24h"
+local FNG_URL = "https://api.alternative.me/fng/?limit=1"
+
+-- Percent-encode everything except unreserved URL characters.
+local function url_encode(s)
+  return (s:gsub("[^%w%-_%.~]", function(ch)
+    return string.format("%%%02X", ch:byte())
+  end))
+end
+
+-- Headers for CoinGecko; the optional Demo key lifts the anonymous rate limit.
+local function coingecko_headers(key)
+  local headers = {["User-Agent"] = USER_AGENT}
+  if key and key ~= "" then headers["x-cg-demo-api-key"] = key end
+  return headers
+end
+
+-- The device (and the emulator) runs ONE HTTP request at a time: a second
+-- `net:request` while one is in flight returns `nil, "busy"` and its callback never
+-- fires. So requests are queued here and started one after another.
+local queue = {}
+local inflight = false
+local inflight_since = 0
+local STALE_SEC = 3 * TIMEOUT_MS / 1000   -- a request this old is presumed lost
+
+local function epoch(C)
+  local ok, t = pcall(function() return C.clock:now() end)
+  return (ok and type(t) == "table" and tonumber(t.epoch_sec)) or 0
+end
+
+local start_next
+
+-- Perform one queued request. Its completion starts the next one.
+local function run(C, job)
+  local finished = false
+  -- Runs once per request, whatever happens: hands the outcome to `done`, asks the
+  -- host to redraw, then starts the next queued request.
+  local function complete(data, err, body)
+    if finished then return end
+    finished = true
+    inflight = false
+    local ok, e = pcall(job.done, data, err, body)
+    if not ok then pcall(job.done, nil, tostring(e)) end
+    pcall(function() C:invalidate() end)
+    start_next(C)
+  end
+
+  local ok, req_err = pcall(function()
+    C.net:keep_wifi(WIFI_KEEP_MS)
+    local handle, err = C.net:request({
+      url = job.url,
+      method = "GET",
+      headers = job.headers,
+      timeout_ms = TIMEOUT_MS,
+    }, function(_ctx, resp)
+      local ok2, data, derr, body = pcall(function()
+        if type(resp) ~= "table" or type(resp.body) ~= "string" then
+          return nil, "empty response"
+        end
+        local code = tonumber(resp.status or resp.code)
+        if code and (code < 200 or code >= 300) then return nil, "HTTP " .. tostring(code) end
+        local decoded = C.json:decode(resp.body)
+        if type(decoded) ~= "table" then return nil, "invalid JSON" end
+        return decoded, nil, resp.body
+      end)
+      if ok2 then
+        complete(data, derr, body)
+      else
+        complete(nil, tostring(data))
+      end
+    end)
+    -- A refused request (e.g. "busy") never calls back.
+    if err ~= nil then error(tostring(err), 0) end
+  end)
+  if not ok then complete(nil, tostring(req_err)) end
+end
+
+start_next = function(C)
+  if #queue == 0 then return end
+  if inflight and epoch(C) - inflight_since < STALE_SEC then return end
+  inflight = true
+  inflight_since = epoch(C)
+  run(C, table.remove(queue, 1))
+end
+
+-- GET `url` and decode the body as JSON, queued behind any request in flight.
+-- Calls done(decoded, nil, raw_body) on success or done(nil, reason) on failure,
+-- then asks the host to redraw. Never raises.
+function M.request_json(C, url, headers, done)
+  if not C or not C.net then
+    done(nil, "network API unavailable")
+    return
+  end
+  queue[#queue + 1] = {url = url, headers = headers or {["User-Agent"] = USER_AGENT}, done = done}
+  start_next(C)
+end
+
+-- Binance 24h tickers for `symbols` (array of strings, e.g. {"BTCUSDT"}).
+function M.fetch_tickers(C, symbols, done)
+  local parts = {}
+  for i, s in ipairs(symbols) do parts[i] = '"' .. s .. '"' end
+  local url = BINANCE_URL .. url_encode("[" .. table.concat(parts, ",") .. "]")
+  M.request_json(C, url, {["User-Agent"] = USER_AGENT}, done)
+end
+
+-- CoinGecko global market stats. `key` is the optional Demo API key.
+function M.fetch_global(C, key, done)
+  M.request_json(C, COINGECKO_GLOBAL_URL, coingecko_headers(key), done)
+end
+
+-- CoinGecko market data for Monero.
+function M.fetch_xmr(C, key, done)
+  M.request_json(C, COINGECKO_XMR_URL, coingecko_headers(key), done)
+end
+
+-- Alternative.me Fear & Greed index (latest reading only).
+function M.fetch_fng(C, done)
+  M.request_json(C, FNG_URL, {["User-Agent"] = USER_AGENT}, done)
+end
+
+-- Seconds to wait before retrying a source after `fails` consecutive failures:
+-- 60, 120, 240 ... capped at 15 minutes. 0 when there is no failure.
+function M.backoff_sec(fails)
+  if not fails or fails <= 0 then return 0 end
+  return math.min(60 * 2 ^ (fails - 1), 900)
+end
+
+-- Freshness flag for one data source, shown next to its block on screen.
+--   s         per-source bookkeeping: {fails, session_ok}
+--   has_data  true when the screen has a value for it (fetched now or restored from cache)
+-- Returns nil (fresh), "cached", "unavailable" or "loading".
+function M.health(s, has_data)
+  if s.fails > 0 then return has_data and "cached" or "unavailable" end
+  if s.session_ok then return nil end
+  return has_data and "cached" or "loading"
+end
+
+-- Keep Wi-Fi up for the standard window (errors are the caller's to handle).
+function M.hold_wifi(C)
+  if C and C.net then C.net:keep_wifi(WIFI_KEEP_MS) end
+end
+
+-- Release the Wi-Fi hold (call when the app is closed). Never raises.
+function M.release_wifi(C)
+  if C and C.net then pcall(function() C.net:keep_wifi(1) end) end
+end
+
+return M

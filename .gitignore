@@ -1,13 +1,20 @@
-cat > .gitignore << 'EOF'
 # Python
 __pycache__/
 *.py[cod]
 .venv/
 venv/
 
-# Environment variables
+# Build output
+dist/
+*.xtapp
+
+# Secrets (CoinGecko Demo key lives in settings.txt on the device)
+settings.txt
 .env
 .env.*
+
+# inkemu emulator state
+.emu/
 
 # IDE
 .idea/
@@ -18,4 +25,3 @@ venv/
 
 # Logs
 *.log
-EOF
