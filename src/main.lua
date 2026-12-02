@@ -12,7 +12,10 @@
 --
 -- Data sources ("source" = key of SOURCES below):
 --   market  Binance (market-data-only)  BTC/ETH/SOL vs USDT 24h tickers   user-chosen: manual / 1 min / 5 min
---   xmr     CoinGecko /coins/markets    XMR                               every 30 min
+--   trend   Binance klines              BTC/ETH/SOL 24 hourly closes (sparklines) every 30 min
+--   chart_* Binance klines              BTC candles + volume for the chart; one source per
+--                                       timeframe (1h / 4h / 1d), only the selected one runs, every 30 min
+--   xmr     CoinGecko /coins/markets    XMR price + 24 h sparkline        every 30 min
 --   global  CoinGecko /global           market cap, volume, BTC dominance every 30 min
 --   fng     Alternative.me              Fear & Greed                      every 1 h
 --
@@ -46,12 +49,13 @@ local C
 local function new_source()
   return {
     last_ok = 0,           -- epoch seconds of the last success (persisted)
-    stamp = nil,           -- "HH:MM" of the last success (persisted)
+    stamp = nil,           -- "YYYY-MM-DD HH:MM" of the last success (persisted)
     last_try = 0,          -- epoch seconds of the last attempt
     fails = 0,             -- consecutive failures
     next_try = 0,          -- epoch seconds before which a scheduled retry is skipped
     session_ok = false,    -- fetched successfully since the app started
     busy = false,          -- request in flight
+    error = nil,           -- message of the last failure, cleared by the next success
   }
 end
 
@@ -60,11 +64,17 @@ local state = {
   market = {},          -- [symbol] = quote (see market.lua)
   global_stats = {},    -- {market_cap, volume, btc_dominance}
   sentiment = {},       -- {value, label}
-  src = {market = new_source(), xmr = new_source(), global = new_source(), fng = new_source()},
-  status = "Starting...",   -- one-line message at the bottom of the screen
+  trend = {},           -- [symbol] = hourly closes, oldest first (Binance symbols)
+  chart = {},           -- [timeframe] = BTC candles {open, high, low, close, volume}
+  src = {market = new_source(), trend = new_source(), xmr = new_source(), global = new_source(), fng = new_source()},
+  status = nil,         -- last unexpected error (startup / tick / input), shown at the bottom
 }
 
-local prefs = {refresh_sec = DEFAULT_REFRESH_SEC}
+-- User choices, persisted by storage.lua: auto-refresh interval and chart timeframe.
+local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1]}
+
+-- One bookkeeping entry per chart timeframe, so switching back to a fetched one is instant.
+for _, tf in ipairs(Market.TIMEFRAMES) do state.src["chart_" .. tf] = new_source() end
 
 -- Current epoch seconds from the device clock; 0 when unavailable.
 local function now_sec()
@@ -81,13 +91,23 @@ local function clock_text()
   return string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
 end
 
+-- "YYYY-MM-DD HH:MM" for the update stamps; just "HH:MM" if the clock has no date fields.
+local function stamp_text()
+  local ok, t = pcall(function() return C.clock:now() end)
+  if not ok or type(t) ~= "table" then return nil end
+  local hm = string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
+  local y, m, d = tonumber(t.year), tonumber(t.month), tonumber(t.day)
+  if y and m and d then return string.format("%04d-%02d-%02d %s", y, m, d, hm) end
+  return hm
+end
+
 local function invalidate()
   if C then pcall(function() C:invalidate() end) end
 end
 
 -- Regular intervals of the slow sources, in seconds. Prices have none: they refresh
 -- on every host tick, whose period is the user's choice.
-local SLOW_INTERVAL_SEC = {xmr = 1800, global = 1800, fng = 3600}
+local SLOW_INTERVAL_SEC = {trend = 1800, xmr = 1800, global = 1800, fng = 3600}
 
 -- What each source does. fetch(done) starts the request; apply(data) stores the
 -- parsed result and returns true, or returns false and a reason.
@@ -101,7 +121,20 @@ local SOURCES = {
       for symbol, quote in pairs(quotes) do state.market[symbol] = quote end
       return true
     end,
-    ok = "Prices updated", fail = "Price error: ",
+    fail = "Price error: ",
+  },
+  trend = {
+    fetch = function(done) Api.fetch_klines_many(C, Market.BINANCE_SYMBOLS, "1h", 24, done) end,
+    apply = function(data)
+      local any = false
+      for symbol, raw in pairs(data) do
+        local closes = Market.parse_klines(raw)
+        if closes then state.trend[symbol] = closes; any = true end
+      end
+      if not any then return false, "no candles" end
+      return true
+    end,
+    fail = "Trend unavailable: ",
   },
   xmr = {
     fetch = function(done) Api.fetch_xmr(C, Storage.read_cg_key(C), done) end,
@@ -111,7 +144,7 @@ local SOURCES = {
       state.market[Market.XMR_SYMBOL] = quote
       return true
     end,
-    ok = "XMR updated", fail = "XMR unavailable: ",
+    fail = "XMR unavailable: ",
   },
   global = {
     fetch = function(done) Api.fetch_global(C, Storage.read_cg_key(C), done) end,
@@ -121,7 +154,7 @@ local SOURCES = {
       state.global_stats = parsed
       return true
     end,
-    ok = "Market stats updated", fail = "Global stats unavailable: ",
+    fail = "Global stats unavailable: ",
   },
   fng = {
     fetch = function(done) Api.fetch_fng(C, done) end,
@@ -131,9 +164,24 @@ local SOURCES = {
       state.sentiment = parsed
       return true
     end,
-    ok = "Sentiment updated", fail = "Sentiment unavailable: ",
+    fail = "Sentiment unavailable: ",
   },
 }
+
+-- BTC candle chart: one source per timeframe.
+for _, tf in ipairs(Market.TIMEFRAMES) do
+  SOURCES["chart_" .. tf] = {
+    fetch = function(done) Api.fetch_klines(C, "BTCUSDT", tf, Market.CHART_CANDLES, done) end,
+    apply = function(data)
+      local candles = Market.parse_candles(data)
+      if not candles then return false, "no candles" end
+      state.chart[tf] = candles
+      return true
+    end,
+    fail = "Chart unavailable: ",
+  }
+  SLOW_INTERVAL_SEC["chart_" .. tf] = 1800
+end
 
 -- Fetch one source now. Records success / failure on its bookkeeping and redraws.
 local function fetch(name)
@@ -150,16 +198,22 @@ local function fetch(name)
       s.next_try = 0
       s.session_ok = true
       s.last_ok = now_sec()
-      s.stamp = clock_text() or s.stamp
-      state.status = def.ok
+      s.stamp = stamp_text() or s.stamp
+      s.error = nil
       Storage.save_cache(C, state)
     else
       s.fails = s.fails + 1
       s.next_try = now_sec() + Api.backoff_sec(s.fails)
-      state.status = def.fail .. tostring(reason)
+      s.error = def.fail .. tostring(reason)
     end
     invalidate()
   end)
+end
+
+-- Sources the scheduler runs, prices first so they are the first thing on screen.
+-- Of the chart sources only the selected timeframe is active.
+local function active_sources()
+  return {"market", "trend", "chart_" .. prefs.chart_tf, "xmr", "global", "fng"}
 end
 
 -- Should the scheduler fetch this source on a host tick?
@@ -176,7 +230,7 @@ end
 -- Host tick: fetch whatever is due.
 local function refresh_due()
   local now = now_sec()
-  for _, name in ipairs({"market", "xmr", "global", "fng"}) do
+  for _, name in ipairs(active_sources()) do
     if is_due(name, now) then fetch(name) end
   end
 end
@@ -184,7 +238,7 @@ end
 -- Manual refresh: fetch every source once, ignoring intervals and backoff.
 local function refresh_all()
   local now = now_sec()
-  for _, name in ipairs({"market", "xmr", "global", "fng"}) do
+  for _, name in ipairs(active_sources()) do
     local s = state.src[name]
     if not (now > 0 and now - s.last_try < MANUAL_MIN_GAP_SEC) then fetch(name) end
   end
@@ -209,7 +263,24 @@ local function cycle_refresh()
   prefs.refresh_sec = REFRESH_OPTIONS[i % #REFRESH_OPTIONS + 1].sec
   Storage.save_prefs(C, prefs)
   apply_tick()
-  state.status = "Auto refresh: " .. select(2, refresh_option()).label
+end
+
+-- Footer tabs: show another chart timeframe, fetching it when it is missing or stale.
+local function select_timeframe(tf)
+  prefs.chart_tf = tf
+  Storage.save_prefs(C, prefs)
+  local name = "chart_" .. tf
+  local s, now = state.src[name], now_sec()
+  if s.last_ok == 0 or s.fails > 0 or (now > 0 and now - s.last_ok >= SLOW_INTERVAL_SEC[name]) then
+    fetch(name)
+  end
+end
+
+-- First failure message among the sources the scheduler runs, for the bottom line.
+local function first_error()
+  for _, name in ipairs(active_sources()) do
+    if state.src[name].error then return state.src[name].error end
+  end
 end
 
 -- Freshness flag per block, for the renderer.
@@ -217,8 +288,13 @@ local function build_view()
   local src = state.src
   return {
     refresh_label = select(2, refresh_option()).label,
+    error = state.status or first_error(),
+    clock = clock_text(),
+    chart_tf = prefs.chart_tf,
     flags = {
+      chart = Api.health(src["chart_" .. prefs.chart_tf], state.chart[prefs.chart_tf] ~= nil),
       market = Api.health(src.market, state.market.BTCUSDT ~= nil),
+      trend = Api.health(src.trend, state.trend.BTCUSDT ~= nil),
       xmr = Api.health(src.xmr, state.market[Market.XMR_SYMBOL] ~= nil),
       global = Api.health(src.global, state.global_stats.market_cap ~= nil),
       fng = Api.health(src.fng, state.sentiment.value ~= nil),
@@ -233,6 +309,9 @@ function on_load(c)
     Storage.load_cache(C, state)
     local saved = Storage.load_prefs(C)
     if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
+    for _, tf in ipairs(Market.TIMEFRAMES) do
+      if saved.chart_tf == tf then prefs.chart_tf = tf end
+    end
     apply_tick()
     Api.hold_wifi(C)
     refresh_due()
@@ -242,6 +321,7 @@ end
 
 -- Host hook: periodic tick (period set by C:set_tick). Never called in manual mode.
 function on_tick(c, dt)
+  state.status = nil
   local ok, err = pcall(refresh_due)
   if not ok then state.status = "Tick error: " .. tostring(err) end
 end
@@ -258,6 +338,7 @@ end
 -- refresh; a tap on the left footer button cycles the auto-refresh interval.
 -- Returns true to mark the event handled.
 function on_input(c, ev)
+  state.status = nil
   local ok, err = pcall(function()
     if type(ev) ~= "table" then return end
     if ev.type == "pointer" and ev.phase == "up" then
@@ -266,6 +347,9 @@ function on_input(c, ev)
         refresh_all()
       elseif hit == "interval" then
         cycle_refresh()
+      elseif hit then
+        local tf = hit:match("^tf:(%w+)$")
+        if tf then select_timeframe(tf) end
       end
     elseif ev.type == "key" and ev.phase ~= "up" and ev.key == "ok" then
       refresh_all()

@@ -27,9 +27,10 @@ local WIFI_KEEP_MS = 5 * 60 * 1000
 local TIMEOUT_MS = 20000
 
 local BINANCE_URL = "https://data-api.binance.vision/api/v3/ticker/24hr?symbols="
+local BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 local COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
 local COINGECKO_XMR_URL = "https://api.coingecko.com/api/v3/coins/markets"
-  .. "?vs_currency=usd&ids=monero&price_change_percentage=24h"
+  .. "?vs_currency=usd&ids=monero&price_change_percentage=24h&sparkline=true"
 local FNG_URL = "https://api.alternative.me/fng/?limit=1"
 
 -- Percent-encode everything except unreserved URL characters.
@@ -132,6 +133,27 @@ function M.fetch_tickers(C, symbols, done)
   for i, s in ipairs(symbols) do parts[i] = '"' .. s .. '"' end
   local url = BINANCE_URL .. url_encode("[" .. table.concat(parts, ",") .. "]")
   M.request_json(C, url, {["User-Agent"] = USER_AGENT}, done)
+end
+
+-- Binance candles for one symbol, e.g. ("BTCUSDT", "1h", 24).
+function M.fetch_klines(C, symbol, interval, limit, done)
+  local url = string.format("%s?symbol=%s&interval=%s&limit=%d", BINANCE_KLINES_URL, symbol, interval, limit)
+  M.request_json(C, url, {["User-Agent"] = USER_AGENT}, done)
+end
+
+-- Candles for several symbols (queued, one request at a time).
+-- done({[symbol] = raw_payload}) when at least one succeeded, else done(nil, first_error).
+function M.fetch_klines_many(C, symbols, interval, limit, done)
+  local results, pending, first_err = {}, #symbols, nil
+  for _, symbol in ipairs(symbols) do
+    M.fetch_klines(C, symbol, interval, limit, function(data, err)
+      if data then results[symbol] = data else first_err = first_err or err end
+      pending = pending - 1
+      if pending == 0 then
+        if next(results) then done(results) else done(nil, first_err) end
+      end
+    end)
+  end
 end
 
 -- CoinGecko global market stats. `key` is the optional Demo API key.
@@ -253,6 +275,47 @@ function M.fmt_dominance(v)
   return string.format("%.1f%%", n)
 end
 
+-- Line chart of `values` inside the box (x, y, w, h), scaled so that both the series
+-- and `current` fit. Returns the flat point list {x1, y1, x2, y2, ...} and the y of
+-- `current` (for a reference line). A flat series is drawn mid-height.
+-- nil with fewer than 2 values.
+function M.sparkline(values, current, x, y, w, h)
+  if type(values) ~= "table" or #values < 2 then return nil end
+  local lo, hi = math.huge, -math.huge
+  for _, v in ipairs(values) do
+    lo, hi = math.min(lo, v), math.max(hi, v)
+  end
+  current = tonumber(current)
+  if current then lo, hi = math.min(lo, current), math.max(hi, current) end
+  local span, n, pts = hi - lo, #values, {}
+  local function scale(v)
+    return math.floor((span > 0 and (y + h - (v - lo) / span * h) or (y + h / 2)) + 0.5)
+  end
+  for i, v in ipairs(values) do
+    pts[#pts + 1] = math.floor(x + (i - 1) * w / (n - 1) + 0.5)
+    pts[#pts + 1] = scale(v)
+  end
+  return pts, current and scale(current) or nil
+end
+
+-- Extremes of a candle list (see market.parse_candles): lowest low, highest high,
+-- largest volume. nil for an empty list.
+function M.chart_range(candles)
+  if type(candles) ~= "table" or #candles == 0 then return nil end
+  local lo, hi, vmax = math.huge, -math.huge, 0
+  for _, c in ipairs(candles) do
+    lo, hi, vmax = math.min(lo, c[3]), math.max(hi, c[2]), math.max(vmax, c[5])
+  end
+  return lo, hi, vmax
+end
+
+-- Point on a half-circle gauge centred at (cx, cy): frac 0 is the left end,
+-- 0.5 the top, 1 the right end. Returns integer x, y.
+function M.gauge_point(cx, cy, r, frac)
+  local angle = math.pi * (1 - math.max(0, math.min(1, frac)))
+  return math.floor(cx + r * math.cos(angle) + 0.5), math.floor(cy - r * math.sin(angle) + 0.5)
+end
+
 return M
 end
 
@@ -263,21 +326,27 @@ __mods['market'] = function()
 --
 -- Pure module: no device APIs, so it can be unit-tested with a plain Lua interpreter.
 -- Every quote is normalised to the same shape:
---   { price, change (24h %), high, low, quote_volume }
+--   { price, change (24h %), change_abs (24h, USD), high, low, quote_volume }
+-- CoinGecko quotes also carry `spark`: the last 24 hourly prices.
 
 local M = {}
 
 -- Assets shown on screen, in display order. `symbol` is the key used in the
 -- market table; XMR is not on Binance's data API, so it comes from CoinGecko.
 M.ASSETS = {
-  {symbol = "BTCUSDT", name = "BTC"},
-  {symbol = "ETHUSDT", name = "ETH"},
-  {symbol = "SOLUSDT", name = "SOL"},
-  {symbol = "XMRUSDT", name = "XMR"},
+  {symbol = "BTCUSDT", name = "BTC", full = "Bitcoin"},
+  {symbol = "ETHUSDT", name = "ETH", full = "Ethereum"},
+  {symbol = "SOLUSDT", name = "SOL", full = "Solana"},
+  {symbol = "XMRUSDT", name = "XMR", full = "Monero"},
 }
 
 -- Symbols requested from Binance in a single 24h ticker call.
 M.BINANCE_SYMBOLS = {"BTCUSDT", "ETHUSDT", "SOLUSDT"}
+
+-- Candle sizes offered on the BTC chart, shortest first. The chart always shows the
+-- last CHART_CANDLES candles of the chosen size.
+M.TIMEFRAMES = {"1h", "4h", "1d"}
+M.CHART_CANDLES = 48
 
 -- Key under which the CoinGecko XMR quote is stored in the market table.
 M.XMR_SYMBOL = "XMRUSDT"
@@ -292,6 +361,7 @@ function M.parse_tickers(data)
       out[item.symbol] = {
         price = tonumber(item.lastPrice),
         change = tonumber(item.priceChangePercent),
+        change_abs = tonumber(item.priceChange),
         high = tonumber(item.highPrice),
         low = tonumber(item.lowPrice),
         quote_volume = tonumber(item.quoteVolume),
@@ -306,22 +376,79 @@ end
 function M.parse_coingecko_market(data)
   local row = type(data) == "table" and data[1]
   if type(row) ~= "table" then return nil end
+  -- sparkline_in_7d holds hourly prices for 7 days; keep the last 24 hours.
+  local spark
+  local raw = type(row.sparkline_in_7d) == "table" and row.sparkline_in_7d.price
+  if type(raw) == "table" then
+    spark = {}
+    for i = math.max(1, #raw - 23), #raw do spark[#spark + 1] = tonumber(raw[i]) end
+    if #spark < 2 then spark = nil end
+  end
   return {
     price = tonumber(row.current_price),
     change = tonumber(row.price_change_percentage_24h),
+    change_abs = tonumber(row.price_change_24h),
+    spark = spark,
     high = tonumber(row.high_24h),
     low = tonumber(row.low_24h),
     quote_volume = tonumber(row.total_volume),
   }
 end
 
--- "$67890" (>= 1000), "$12.34" (>= 1), "$0.1234" (< 1); "--" when unavailable.
+-- Parse Binance `/api/v3/klines` (array of candles, close price at index 5, as a string)
+-- into an array of closing prices, oldest first. nil when fewer than 2 usable candles.
+function M.parse_klines(data)
+  if type(data) ~= "table" then return nil end
+  local closes = {}
+  for _, k in ipairs(data) do
+    local close = type(k) == "table" and tonumber(k[5])
+    if close then closes[#closes + 1] = close end
+  end
+  if #closes < 2 then return nil end
+  return closes
+end
+
+-- Parse Binance `/api/v3/klines` into candles {open, high, low, close, volume}
+-- (arrays of numbers), oldest first. nil when fewer than 2 usable candles.
+function M.parse_candles(data)
+  if type(data) ~= "table" then return nil end
+  local out = {}
+  for _, k in ipairs(data) do
+    if type(k) == "table" then
+      local o, h, l, c = tonumber(k[2]), tonumber(k[3]), tonumber(k[4]), tonumber(k[5])
+      if o and h and l and c then out[#out + 1] = {o, h, l, c, tonumber(k[6]) or 0} end
+    end
+  end
+  if #out < 2 then return nil end
+  return out
+end
+
+-- Insert thousands separators into a plain digit string: "59274" -> "59,274".
+local function group(digits)
+  local out = digits:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+  return (out:gsub("^,", ""))
+end
+
+-- "$59,274" (>= 1000), "$12.34" (>= 1), "$0.1234" (< 1); "--" when unavailable.
 function M.fmt_price(v)
   local n = tonumber(v)
   if not n then return "--" end
-  if n >= 1000 then return string.format("$%.0f", n) end
+  if n >= 1000 then return "$" .. group(string.format("%.0f", n)) end
   if n >= 1 then return string.format("$%.2f", n) end
   return string.format("$%.4f", n)
+end
+
+-- Same as fmt_price without the "$", for tables where the currency is in the header.
+function M.fmt_num(v)
+  local s = M.fmt_price(v)
+  return (s:gsub("^%$", ""))
+end
+
+-- Signed absolute change: "-660.01", "+1.56", "+0.0123" (4 decimals under 1); "--" when unavailable.
+function M.fmt_change(v)
+  local n = tonumber(v)
+  if not n then return "--" end
+  return string.format(math.abs(n) < 1 and "%+.4f" or "%+.2f", n)
 end
 
 -- Signed percentage such as "+1.25%"; "--" when unavailable.
@@ -337,22 +464,31 @@ end
 __mods['renderer'] = function()
 -- renderer.lua
 -- Drawing for the 480x800 e-ink screen. Reads the app state, never mutates it.
--- Layout is black-on-white with hairline rules only (no filled panels), to keep
--- e-ink refreshes clean. Coordinates are absolute pixels, top-left origin.
+-- Black on white, hairline rules and frames only: solid areas ghost on e-ink and
+-- the host has no grey. Coordinates are absolute pixels, top-left origin.
 --
---   y=14   header
---   y=72   market watch table: asset, price, 24h change, data source
---   y=370  market indicators (CoinGecko): market cap, volume, BTC dominance
---   y=540  Fear & Greed (Alternative.me)
---   y=644  BTC 24h range (Binance) with a position marker
---   y=724  footer: per-source update times, buttons, status line
+--   y=6    header: logo, pair, clock of the last redraw
+--   y=62   global strip: market cap | 24 h volume | BTC dominance (CoinGecko), with dividers
+--   y=140  MARKET WATCH: column heads, then symbol, price, 24 h change, 24 h trend line
+--          (dashed = current price)
+--   y=346  FEAR & GREED gauge (left) and BTC 24H RANGE (right)
+--   y=510  BTC PRICE CHART: candles with volume bars along the bottom, tabs 1H / 4H / 1D
+--   y=724  footer: Global update date + time (an error replaces it), two framed buttons
 --
--- Every block names its data source. A block whose source is stale or failing
--- gets a flag ("cached" / "unavailable" / "loading") next to that name, so the
--- rest of the page keeps showing the last good data.
+-- Every block names its data source. A block whose source is stale or failing gets
+-- a flag ("cached" / "unavailable" / "loading") next to that name, so the rest of
+-- the page keeps showing the last good data.
 --
--- `flags` (computed by main.lua) maps a source to nil (fresh) or a flag string:
---   market = Binance, xmr / global = CoinGecko, fng = Alternative.me
+-- The host runs at most ~1024 draw commands per redraw (the rest is silently
+-- dropped): one polyline per curve, and no dashed grids. A full page is ~350.
+--
+-- `view` (computed by main.lua):
+--   flags         source -> nil (fresh) or a flag string; keys: market, trend, chart
+--                 (Binance), xmr, global (CoinGecko), fng (Alternative.me)
+--   refresh_label text of the interval button
+--   chart_tf      selected chart timeframe, one of market.TIMEFRAMES
+--   error         message for the bottom line, or nil
+--   clock         "HH:MM" or nil
 
 local Market = require("market")
 local Indicators = require("indicators")
@@ -362,25 +498,58 @@ local M = {}
 M.WIDTH = 480
 M.HEIGHT = 800
 
-local LEFT, RIGHT = 16, 464
+local LEFT, RIGHT = 18, 462
 
--- Touch targets in the footer. Everything below BUTTON_MIN_Y is a button row:
--- the right part refreshes, the left part cycles the auto-refresh interval.
+-- Touch targets. Footer: everything below BUTTON_MIN_Y is a button row, the right
+-- part refreshes and the left part cycles the auto-refresh interval. Chart tabs sit
+-- on the chart title row.
 local BUTTON_MIN_Y = 745
-local REFRESH_MIN_X = 300
+local REFRESH_MIN_X = 240
+local TAB_Y, TAB_H, TAB_W, TAB_GAP = 514, 28, 44, 4
+local TABS_X = RIGHT - (#Market.TIMEFRAMES * TAB_W + (#Market.TIMEFRAMES - 1) * TAB_GAP)
 
--- What a pointer release at (x, y) hits: "refresh", "interval" or nil.
+-- What a pointer release at (x, y) hits: "refresh", "interval", "tf:<timeframe>" or nil.
 function M.hit_test(x, y)
-  if y < BUTTON_MIN_Y then return nil end
-  return x >= REFRESH_MIN_X and "refresh" or "interval"
+  if y >= BUTTON_MIN_Y then
+    return x >= REFRESH_MIN_X and "refresh" or "interval"
+  end
+  if y >= TAB_Y - 4 and y <= TAB_Y + TAB_H + 4 and x >= TABS_X - TAB_GAP then
+    local i = math.floor((x - TABS_X) / (TAB_W + TAB_GAP)) + 1
+    return "tf:" .. Market.TIMEFRAMES[math.max(1, math.min(#Market.TIMEFRAMES, i))]
+  end
+  return nil
 end
 
 -- `ui` = {g = graphics, fonts = C.fonts or nil}; falls back to the default font.
+local function font(ui, size)
+  return ui.fonts and ui.fonts[size or "small"]
+end
+
 local function text(ui, x, y, s, size)
   local opts = {}
-  local f = ui.fonts and ui.fonts[size or "small"]
+  local f = font(ui, size)
   if f then opts.font = f end
   ui.g:text(x, y, tostring(s or "-"), opts)
+end
+
+-- Pixel width of `s`; an estimate when the host font cannot measure.
+local function text_width(ui, s, size)
+  local f = font(ui, size)
+  if f and f.measure then
+    local ok, w = pcall(function() return f:measure(s) end)
+    if ok and tonumber(w) then return tonumber(w) end
+  end
+  return #s * ((size == "small" or not size) and 8 or 13)
+end
+
+-- Text whose right edge is at `x_right`.
+local function text_right(ui, x_right, y, s, size)
+  text(ui, x_right - text_width(ui, s, size), y, s, size)
+end
+
+-- Text centred on `cx`.
+local function text_center(ui, cx, y, s, size)
+  text(ui, math.floor(cx - text_width(ui, s, size) / 2), y, s, size)
 end
 
 local function rule(ui, y)
@@ -393,87 +562,292 @@ local function source_label(name, flag)
   return name
 end
 
-local function draw_header(ui)
-  text(ui, 18, 14, "INKCRYPTO", "large")
-  text(ui, 360, 20, "USD / USDT", "small")
-  rule(ui, 58)
-end
-
-local function draw_prices(ui, state, flags)
-  text(ui, 18, 72, "MARKET WATCH", "medium")
-  text(ui, 18, 106, "ASSET", "small")
-  text(ui, 120, 106, "PRICE", "small")
-  text(ui, 260, 106, "24H", "small")
-  text(ui, 350, 106, "SOURCE", "small")
-  rule(ui, 132)
-  for i, asset in ipairs(Market.ASSETS) do
-    local y = 145 + (i - 1) * 54
-    local q = state.market[asset.symbol] or {}
-    local is_xmr = asset.symbol == Market.XMR_SYMBOL
-    local flag = is_xmr and flags.xmr or flags.market
-    text(ui, 20, y, asset.name, "medium")
-    text(ui, 120, y, Market.fmt_price(q.price), "medium")
-    text(ui, 260, y, Market.fmt_pct(q.change), "small")
-    -- With a flag the source name moves up so both lines fit between the rules.
-    text(ui, 350, flag and y - 8 or y, is_xmr and "CoinGecko" or "Binance", "small")
-    if flag then text(ui, 350, y + 12, flag, "small") end
-    rule(ui, y + 34)
+-- "(cached)" etc. when a source is not fresh; nil when it is fine. The source names
+-- themselves are no longer drawn on the sections (see the commented-out labels below).
+local function flag_label(...)
+  for _, flag in ipairs({...}) do
+    if flag then return "(" .. flag .. ")" end
   end
 end
 
-local function draw_metrics(ui, state, flags)
-  local gs, s = state.global_stats, state.sentiment
-  rule(ui, 370)
-  text(ui, 18, 384, "MARKET INDICATORS", "medium")
-  text(ui, 250, 390, source_label("CoinGecko", flags.global), "small")
-  text(ui, 18, 422, "TOTAL MARKET CAP", "small")
-  text(ui, 250, 422, Indicators.fmt_big(gs.market_cap), "medium")
-  text(ui, 18, 462, "24H MARKET VOLUME", "small")
-  text(ui, 250, 462, Indicators.fmt_big(gs.volume), "medium")
-  text(ui, 18, 502, "BTC DOMINANCE", "small")
-  text(ui, 250, 502, Indicators.fmt_dominance(gs.btc_dominance), "medium")
-  rule(ui, 540)
-  text(ui, 18, 554, "FEAR & GREED", "medium")
-  text(ui, 200, 560, source_label("Alternative.me", flags.fng), "small")
-  text(ui, 18, 592, (s.value and tostring(s.value) or "--") .. " / 100", "large")
-  text(ui, 200, 600, s.label or "No reading", "medium")
-  rule(ui, 644)
+-- Solid triangle, 11 px wide and 8 tall, pointing up (dir > 0) or down.
+local function arrow(ui, x, y, dir)
+  for i = 0, 7 do
+    local half = dir > 0 and i * 5 / 7 or (7 - i) * 5 / 7
+    ui.g:line(math.floor(x + 5 - half + 0.5), y + i, math.floor(x + 5 + half + 0.5), y + i)
+  end
 end
 
--- BTC range: low / high figures plus a bar with a tick at the current price.
+-- Dashed horizontal line.
+local function dashed(ui, x1, x2, y)
+  local x = x1
+  while x < x2 do
+    ui.g:line(x, y, math.min(x + 4, x2), y)
+    x = x + 8
+  end
+end
+
+-- Half-circle gauge for the Fear & Greed value (0-100): the band up to the value is
+-- solid black, the rest an empty outline; ticks mark where the classification changes.
+local FNG_ZONE_EDGES = {0, 0.25, 0.47, 0.55, 0.76, 1}
+local GAUGE_BAND = 8
+
+-- Arc of radius r from fraction f0 to f1 of the half circle, as one polyline.
+local function arc(ui, cx, cy, r, f0, f1)
+  local pts = {}
+  local steps = math.max(2, math.ceil((f1 - f0) * 40))
+  for i = 0, steps do
+    local x, y = Indicators.gauge_point(cx, cy, r, f0 + (f1 - f0) * i / steps)
+    pts[#pts + 1], pts[#pts + 2] = x, y
+  end
+  ui.g:polyline(pts)
+end
+
+local function draw_gauge(ui, cx, cy, r, value)
+  arc(ui, cx, cy, r, 0, 1)
+  arc(ui, cx, cy, r - GAUGE_BAND, 0, 1)
+  for _, edge in ipairs(FNG_ZONE_EDGES) do
+    local ox, oy = Indicators.gauge_point(cx, cy, r, edge)
+    local ix, iy = Indicators.gauge_point(cx, cy, r - GAUGE_BAND, edge)
+    ui.g:line(ox, oy, ix, iy)
+  end
+  -- Fill with concentric arcs 1 px apart, one command each.
+  local v = tonumber(value)
+  if v and v > 0 then
+    for k = 1, GAUGE_BAND - 1 do arc(ui, cx, cy, r - k, 0, math.min(v, 100) / 100) end
+  end
+end
+
+-- Header -------------------------------------------------------------------------
+
+local function draw_header(ui, view)
+  text(ui, LEFT, 6, "INKCRYPTO", "large")
+  text(ui, LEFT, 38, "DIGITAL ASSET MONITOR", "small")
+  text_right(ui, RIGHT, 8, "USD / USDT", "small")
+  -- Time of this redraw: it does not tick on its own, see the update times below.
+  if view.clock then text_right(ui, RIGHT, 32, view.clock, "medium") end
+  rule(ui, 62)
+end
+
+-- Global strip -------------------------------------------------------------------
+
+local function draw_global(ui, state, flags)
+  local gs = state.global_stats
+  local columns = {
+    {LEFT, "MARKET CAP", Indicators.fmt_big(gs.market_cap)},
+    {176, "24H VOLUME", Indicators.fmt_big(gs.volume)},
+    {334, "BTC DOM.", Indicators.fmt_dominance(gs.btc_dominance)},
+  }
+  for _, c in ipairs(columns) do
+    text(ui, c[1], 68, c[2], "small")
+    text(ui, c[1], 90, c[3], "medium")
+  end
+  ui.g:line(164, 70, 164, 112)
+  ui.g:line(322, 70, 322, 112)
+  text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small")
+  rule(ui, 140)
+end
+
+-- MARKET WATCH -------------------------------------------------------------------
+
+local WATCH_TOP, WATCH_ROW = 198, 36
+-- Column centres: every column's head and content are centred on the same x.
+local ASSET_CX, PRICE_CX, CHANGE_CX, TREND_CX = 46, 150, 262, 396
+local SPARK_W = 124
+local SPARK_X = TREND_CX - SPARK_W / 2
+
+local function draw_watch_row(ui, state, asset, top)
+  local q = state.market[asset.symbol] or {}
+  text_center(ui, ASSET_CX, top + 4, asset.name, "medium")
+  text_center(ui, PRICE_CX, top + 4, Market.fmt_price(q.price), "medium")
+
+  -- Arrow + percentage, centred as one unit.
+  local pct_text = Market.fmt_pct(q.change)
+  local pct = tonumber(q.change)
+  local has_arrow = pct and pct ~= 0
+  local unit_w = text_width(ui, pct_text, "small") + (has_arrow and 16 or 0)
+  local x = math.floor(CHANGE_CX - unit_w / 2)
+  if has_arrow then arrow(ui, x, top + 12, pct) end
+  text(ui, x + (has_arrow and 16 or 0), top + 7, pct_text, "small")
+
+  -- 24 h line; the dashed line marks the current price.
+  local series = state.trend[asset.symbol] or q.spark
+  local pts, y_now = Indicators.sparkline(series, q.price, SPARK_X, top + 6, SPARK_W, 22)
+  dashed(ui, SPARK_X, SPARK_X + SPARK_W, y_now or top + 17)
+  if pts then ui.g:polyline(pts) end
+end
+
+-- Which sources are not fresh, e.g. "Binance (cached) | XMR (loading)"; nil when all are fine.
+-- (The plain source names "Binance | XMR: CoinGecko" used to be drawn here when fresh.)
+local function watch_sources(flags)
+  local binance = flags.market or flags.trend
+  if not binance and not flags.xmr then return nil end
+  if binance and binance == flags.xmr then return "Binance + XMR (" .. binance .. ")" end
+  local parts = {}
+  if binance then parts[#parts + 1] = "Binance (" .. binance .. ")" end
+  if flags.xmr then parts[#parts + 1] = "XMR (" .. flags.xmr .. ")" end
+  return table.concat(parts, " | ")
+end
+
+local function draw_watch(ui, state, flags)
+  text(ui, LEFT, 146, "MARKET WATCH", "medium")
+  local sources = watch_sources(flags)
+  if sources then text_right(ui, RIGHT, 150, sources, "small") end
+  -- Column heads, centred over the columns drawn by draw_watch_row.
+  text_center(ui, ASSET_CX, 172, "ASSET", "small")
+  text_center(ui, PRICE_CX, 172, "LAST PRICE", "small")
+  text_center(ui, CHANGE_CX, 172, "24H", "small")
+  text_center(ui, TREND_CX, 172, "TREND", "small")
+  rule(ui, 194)
+  for i, asset in ipairs(Market.ASSETS) do
+    local top = WATCH_TOP + (i - 1) * WATCH_ROW
+    draw_watch_row(ui, state, asset, top)
+    if i < #Market.ASSETS then rule(ui, top + WATCH_ROW - 4) end
+  end
+end
+
+-- FEAR & GREED | BTC 24H RANGE ---------------------------------------------------
+
+local MID_TOP = 346
+local MID_SPLIT = 240
+local RANGE_X = 254
+
+local function draw_sentiment(ui, state, flags)
+  local s = state.sentiment
+  text(ui, LEFT, MID_TOP, "FEAR & GREED", "medium")
+  local cx = math.floor((LEFT + MID_SPLIT - 14) / 2)
+  draw_gauge(ui, cx, 432, 46, s.value)
+  text_center(ui, cx, 436, (s.value and tostring(s.value) or "--") .. " / 100", "medium")
+  text_center(ui, cx, 462, string.upper(s.label or "No reading"), "small")
+  -- text(ui, LEFT, 486, source_label("Alternative.me", flags.fng), "small")
+  local flag = flag_label(flags.fng)
+  if flag then text(ui, LEFT, 486, "Alternative.me " .. flag, "small") end
+end
+
 local function draw_btc_range(ui, state, flags)
   local btc = state.market.BTCUSDT or {}
-  text(ui, 18, 656, "BTC 24H RANGE", "small")
-  text(ui, 250, 656, source_label("Binance", flags.market), "small")
-  text(ui, 18, 680, "L " .. Market.fmt_price(btc.low) .. "     H " .. Market.fmt_price(btc.high), "medium")
+  text(ui, RANGE_X, MID_TOP, "BTC 24H RANGE", "medium")
+  text(ui, RANGE_X, 382, "LOW", "small")
+  text(ui, RANGE_X, 402, Market.fmt_price(btc.low), "medium")
+  text_right(ui, RIGHT, 382, "HIGH", "small")
+  text_right(ui, RIGHT, 402, Market.fmt_price(btc.high), "medium")
+  -- Track with a solid fill up to the current price.
   local pos = Indicators.range_position(btc.low, btc.high, btc.price)
-  if pos then
-    local x = math.floor(LEFT + 2 + pos * (RIGHT - LEFT - 4))
-    ui.g:line(LEFT, 714, RIGHT, 714)
-    ui.g:line(x, 706, x, 722)
+  ui.g:rect(RANGE_X, 440, RIGHT - RANGE_X, 16)
+  if pos and pos > 0 then
+    ui.g:rect(RANGE_X + 2, 442, math.max(2, math.floor((RIGHT - RANGE_X - 4) * pos)), 12, {fill = true})
+  end
+  text(ui, RANGE_X, 462, "CURRENT " .. Market.fmt_price(btc.price), "small")
+  -- text(ui, RANGE_X, 486, source_label("Binance", flags.market), "small")
+  local flag = flag_label(flags.market)
+  if flag then text(ui, RANGE_X, 486, "Binance " .. flag, "small") end
+end
+
+-- BTC PRICE CHART ----------------------------------------------------------------
+
+local PLOT_X0, PLOT_TOP, PLOT_BOTTOM = 76, 550, 714
+local VOL_H = 36        -- height of the volume bars along the bottom of the plot
+local PAD = 4
+
+-- Candlesticks: hollow body when the close is above the open, solid when below.
+-- Volume bars share the plot, in a band along the bottom that candles never enter.
+local function draw_candles(ui, candles)
+  local lo, hi, vmax = Indicators.chart_range(candles)
+  local span = math.max(hi - lo, 1e-9)
+  local price_bottom = PLOT_BOTTOM - VOL_H - 6
+  local function py(v)
+    return math.floor(price_bottom - (v - lo) / span * (price_bottom - PLOT_TOP - PAD) + 0.5)
+  end
+  local step = (RIGHT - PLOT_X0) / #candles
+  for i, c in ipairs(candles) do
+    local cx = math.floor(PLOT_X0 + (i - 0.5) * step)
+    local o, h, l, cl, v = c[1], c[2], c[3], c[4], c[5]
+    ui.g:line(cx, py(h), cx, py(l))
+    local top, bottom = py(math.max(o, cl)), py(math.min(o, cl))
+    local height = math.max(bottom - top, 1)
+    if cl >= o then
+      if height < 3 then ui.g:line(cx - 2, top, cx + 2, top) else ui.g:rect(cx - 2, top, 5, height) end
+    else
+      ui.g:rect(cx - 2, top, 5, math.max(height, 2), {fill = true})
+    end
+    if vmax > 0 and v > 0 then
+      local vh = math.max(1, math.floor(v / vmax * (VOL_H - 2)))
+      ui.g:rect(cx - 2, PLOT_BOTTOM - 2 - vh, 5, vh, {fill = true})
+    end
+  end
+  -- Price axis: highest high, middle, lowest low.
+  for _, v in ipairs({hi, (hi + lo) / 2, lo}) do
+    local y = py(v)
+    ui.g:line(PLOT_X0 - 4, y, PLOT_X0, y)
+    text_right(ui, PLOT_X0 - 8, math.max(PLOT_TOP, math.min(price_bottom - 14, y - 10)), Market.fmt_num(v), "small")
   end
 end
+
+local function draw_tabs(ui, active)
+  for i, tf in ipairs(Market.TIMEFRAMES) do
+    local x = TABS_X + (i - 1) * (TAB_W + TAB_GAP)
+    ui.g:rect(x, TAB_Y, TAB_W, TAB_H)
+    -- Fill is solid black on this host, so the active tab gets a second frame instead.
+    if tf == active then ui.g:rect(x + 3, TAB_Y + 3, TAB_W - 6, TAB_H - 6) end
+    text_center(ui, x + TAB_W / 2, TAB_Y + 4, string.upper(tf), "small")
+  end
+end
+
+local function draw_chart(ui, state, view)
+  rule(ui, 510)
+  -- text(ui, LEFT, TAB_Y, "BTC PRICE CHART", "medium")
+  text(ui, LEFT, TAB_Y, "BTC", "medium")
+  -- Only a problem is worth a word here.
+  if view.flags.chart then text(ui, 80, TAB_Y + 4, "(" .. view.flags.chart .. ")", "small") end
+  draw_tabs(ui, view.chart_tf)
+  ui.g:rect(PLOT_X0, PLOT_TOP, RIGHT - PLOT_X0, PLOT_BOTTOM - PLOT_TOP)
+  local candles = state.chart[view.chart_tf]
+  if candles and #candles >= 2 then
+    draw_candles(ui, candles)
+  else
+    text_center(ui, (PLOT_X0 + RIGHT) / 2, (PLOT_TOP + PLOT_BOTTOM) / 2 - 10, "No chart data", "small")
+  end
+end
+
+-- Footer -------------------------------------------------------------------------
+
+-- A framed button with a 2 px shadow along its right and bottom edges.
+local function draw_button(ui, x, y, w, h, label)
+  ui.g:rect(x, y, w, h)
+  ui.g:line(x + 2, y + h + 1, x + w + 1, y + h + 1)
+  ui.g:line(x + w + 1, y + 2, x + w + 1, y + h + 1)
+  text_center(ui, x + w / 2, y + 4, label, "medium")
+end
+
+local BUTTON_Y, BUTTON_H = 752, 30
+local LEFT_BUTTON_W = 212
+local RIGHT_BUTTON_X = 250
 
 local function draw_footer(ui, state, view)
   rule(ui, 724)
-  local stamp = function(name) return state.src[name].stamp or "--:--" end
-  text(ui, 18, 730,
-    "Prices " .. stamp("market") .. " | Global " .. stamp("global") .. " | F&G " .. stamp("fng"),
-    "small")
-  text(ui, 18, 752, "[ " .. view.refresh_label .. " ]", "medium")
-  text(ui, 320, 752, "[ REFRESH ]", "medium")
-  if state.status and state.status ~= "" then text(ui, 18, 780, state.status, "small") end
+  -- Update line: the Global stamp ("YYYY-MM-DD HH:MM"). An error, when there is one, takes its place.
+  -- text(ui, LEFT, 730, "Prices " .. stamp("market") .. " | Global " .. stamp("global") .. " | F&G " .. stamp("fng"), "small")
+  if view.error then
+    text(ui, LEFT, 728, view.error, "small")
+  else
+    text(ui, LEFT, 728, "Global " .. (state.src.global.stamp or "--:--"), "small")
+  end
+  draw_button(ui, LEFT, BUTTON_Y, LEFT_BUTTON_W, BUTTON_H, view.refresh_label)
+  draw_button(ui, RIGHT_BUTTON_X, BUTTON_Y, RIGHT - RIGHT_BUTTON_X, BUTTON_H, "REFRESH")
 end
 
 -- Draw the whole dashboard. May raise; the caller is expected to pcall it.
---   view = {flags = {...}, refresh_label = "AUTO 1 MIN"}
 function M.draw(g, fonts, state, view)
   local ui = {g = g, fonts = fonts}
   g:clear(0)
-  draw_header(ui)
-  draw_prices(ui, state, view.flags)
-  draw_metrics(ui, state, view.flags)
+  draw_header(ui, view)
+  draw_global(ui, state, view.flags)
+  draw_watch(ui, state, view.flags)
+  rule(ui, 340)
+  draw_sentiment(ui, state, view.flags)
   draw_btc_range(ui, state, view.flags)
+  ui.g:line(MID_SPLIT, MID_TOP + 4, MID_SPLIT, 502)
+  draw_chart(ui, state, view)
   draw_footer(ui, state, view)
 end
 
@@ -505,7 +879,7 @@ local SETTINGS_FILE = "settings.txt"
 local PREFS_FILE = "prefs.json"
 
 -- Data tables of the app state that are persisted as-is.
-local CACHED_TABLES = {"market", "global_stats", "sentiment"}
+local CACHED_TABLES = {"market", "global_stats", "sentiment", "trend", "chart"}
 
 -- Restore the cache into `state` (mutates it). Leaves `state` untouched on any error.
 -- Per-source freshness (`state.src[name].last_ok` epoch seconds, `.stamp` "HH:MM")
@@ -575,7 +949,10 @@ end
 --
 -- Data sources ("source" = key of SOURCES below):
 --   market  Binance (market-data-only)  BTC/ETH/SOL vs USDT 24h tickers   user-chosen: manual / 1 min / 5 min
---   xmr     CoinGecko /coins/markets    XMR                               every 30 min
+--   trend   Binance klines              BTC/ETH/SOL 24 hourly closes (sparklines) every 30 min
+--   chart_* Binance klines              BTC candles + volume for the chart; one source per
+--                                       timeframe (1h / 4h / 1d), only the selected one runs, every 30 min
+--   xmr     CoinGecko /coins/markets    XMR price + 24 h sparkline        every 30 min
 --   global  CoinGecko /global           market cap, volume, BTC dominance every 30 min
 --   fng     Alternative.me              Fear & Greed                      every 1 h
 --
@@ -609,12 +986,13 @@ local C
 local function new_source()
   return {
     last_ok = 0,           -- epoch seconds of the last success (persisted)
-    stamp = nil,           -- "HH:MM" of the last success (persisted)
+    stamp = nil,           -- "YYYY-MM-DD HH:MM" of the last success (persisted)
     last_try = 0,          -- epoch seconds of the last attempt
     fails = 0,             -- consecutive failures
     next_try = 0,          -- epoch seconds before which a scheduled retry is skipped
     session_ok = false,    -- fetched successfully since the app started
     busy = false,          -- request in flight
+    error = nil,           -- message of the last failure, cleared by the next success
   }
 end
 
@@ -623,11 +1001,17 @@ local state = {
   market = {},          -- [symbol] = quote (see market.lua)
   global_stats = {},    -- {market_cap, volume, btc_dominance}
   sentiment = {},       -- {value, label}
-  src = {market = new_source(), xmr = new_source(), global = new_source(), fng = new_source()},
-  status = "Starting...",   -- one-line message at the bottom of the screen
+  trend = {},           -- [symbol] = hourly closes, oldest first (Binance symbols)
+  chart = {},           -- [timeframe] = BTC candles {open, high, low, close, volume}
+  src = {market = new_source(), trend = new_source(), xmr = new_source(), global = new_source(), fng = new_source()},
+  status = nil,         -- last unexpected error (startup / tick / input), shown at the bottom
 }
 
-local prefs = {refresh_sec = DEFAULT_REFRESH_SEC}
+-- User choices, persisted by storage.lua: auto-refresh interval and chart timeframe.
+local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1]}
+
+-- One bookkeeping entry per chart timeframe, so switching back to a fetched one is instant.
+for _, tf in ipairs(Market.TIMEFRAMES) do state.src["chart_" .. tf] = new_source() end
 
 -- Current epoch seconds from the device clock; 0 when unavailable.
 local function now_sec()
@@ -644,13 +1028,23 @@ local function clock_text()
   return string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
 end
 
+-- "YYYY-MM-DD HH:MM" for the update stamps; just "HH:MM" if the clock has no date fields.
+local function stamp_text()
+  local ok, t = pcall(function() return C.clock:now() end)
+  if not ok or type(t) ~= "table" then return nil end
+  local hm = string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
+  local y, m, d = tonumber(t.year), tonumber(t.month), tonumber(t.day)
+  if y and m and d then return string.format("%04d-%02d-%02d %s", y, m, d, hm) end
+  return hm
+end
+
 local function invalidate()
   if C then pcall(function() C:invalidate() end) end
 end
 
 -- Regular intervals of the slow sources, in seconds. Prices have none: they refresh
 -- on every host tick, whose period is the user's choice.
-local SLOW_INTERVAL_SEC = {xmr = 1800, global = 1800, fng = 3600}
+local SLOW_INTERVAL_SEC = {trend = 1800, xmr = 1800, global = 1800, fng = 3600}
 
 -- What each source does. fetch(done) starts the request; apply(data) stores the
 -- parsed result and returns true, or returns false and a reason.
@@ -664,7 +1058,20 @@ local SOURCES = {
       for symbol, quote in pairs(quotes) do state.market[symbol] = quote end
       return true
     end,
-    ok = "Prices updated", fail = "Price error: ",
+    fail = "Price error: ",
+  },
+  trend = {
+    fetch = function(done) Api.fetch_klines_many(C, Market.BINANCE_SYMBOLS, "1h", 24, done) end,
+    apply = function(data)
+      local any = false
+      for symbol, raw in pairs(data) do
+        local closes = Market.parse_klines(raw)
+        if closes then state.trend[symbol] = closes; any = true end
+      end
+      if not any then return false, "no candles" end
+      return true
+    end,
+    fail = "Trend unavailable: ",
   },
   xmr = {
     fetch = function(done) Api.fetch_xmr(C, Storage.read_cg_key(C), done) end,
@@ -674,7 +1081,7 @@ local SOURCES = {
       state.market[Market.XMR_SYMBOL] = quote
       return true
     end,
-    ok = "XMR updated", fail = "XMR unavailable: ",
+    fail = "XMR unavailable: ",
   },
   global = {
     fetch = function(done) Api.fetch_global(C, Storage.read_cg_key(C), done) end,
@@ -684,7 +1091,7 @@ local SOURCES = {
       state.global_stats = parsed
       return true
     end,
-    ok = "Market stats updated", fail = "Global stats unavailable: ",
+    fail = "Global stats unavailable: ",
   },
   fng = {
     fetch = function(done) Api.fetch_fng(C, done) end,
@@ -694,9 +1101,24 @@ local SOURCES = {
       state.sentiment = parsed
       return true
     end,
-    ok = "Sentiment updated", fail = "Sentiment unavailable: ",
+    fail = "Sentiment unavailable: ",
   },
 }
+
+-- BTC candle chart: one source per timeframe.
+for _, tf in ipairs(Market.TIMEFRAMES) do
+  SOURCES["chart_" .. tf] = {
+    fetch = function(done) Api.fetch_klines(C, "BTCUSDT", tf, Market.CHART_CANDLES, done) end,
+    apply = function(data)
+      local candles = Market.parse_candles(data)
+      if not candles then return false, "no candles" end
+      state.chart[tf] = candles
+      return true
+    end,
+    fail = "Chart unavailable: ",
+  }
+  SLOW_INTERVAL_SEC["chart_" .. tf] = 1800
+end
 
 -- Fetch one source now. Records success / failure on its bookkeeping and redraws.
 local function fetch(name)
@@ -713,16 +1135,22 @@ local function fetch(name)
       s.next_try = 0
       s.session_ok = true
       s.last_ok = now_sec()
-      s.stamp = clock_text() or s.stamp
-      state.status = def.ok
+      s.stamp = stamp_text() or s.stamp
+      s.error = nil
       Storage.save_cache(C, state)
     else
       s.fails = s.fails + 1
       s.next_try = now_sec() + Api.backoff_sec(s.fails)
-      state.status = def.fail .. tostring(reason)
+      s.error = def.fail .. tostring(reason)
     end
     invalidate()
   end)
+end
+
+-- Sources the scheduler runs, prices first so they are the first thing on screen.
+-- Of the chart sources only the selected timeframe is active.
+local function active_sources()
+  return {"market", "trend", "chart_" .. prefs.chart_tf, "xmr", "global", "fng"}
 end
 
 -- Should the scheduler fetch this source on a host tick?
@@ -739,7 +1167,7 @@ end
 -- Host tick: fetch whatever is due.
 local function refresh_due()
   local now = now_sec()
-  for _, name in ipairs({"market", "xmr", "global", "fng"}) do
+  for _, name in ipairs(active_sources()) do
     if is_due(name, now) then fetch(name) end
   end
 end
@@ -747,7 +1175,7 @@ end
 -- Manual refresh: fetch every source once, ignoring intervals and backoff.
 local function refresh_all()
   local now = now_sec()
-  for _, name in ipairs({"market", "xmr", "global", "fng"}) do
+  for _, name in ipairs(active_sources()) do
     local s = state.src[name]
     if not (now > 0 and now - s.last_try < MANUAL_MIN_GAP_SEC) then fetch(name) end
   end
@@ -772,7 +1200,24 @@ local function cycle_refresh()
   prefs.refresh_sec = REFRESH_OPTIONS[i % #REFRESH_OPTIONS + 1].sec
   Storage.save_prefs(C, prefs)
   apply_tick()
-  state.status = "Auto refresh: " .. select(2, refresh_option()).label
+end
+
+-- Footer tabs: show another chart timeframe, fetching it when it is missing or stale.
+local function select_timeframe(tf)
+  prefs.chart_tf = tf
+  Storage.save_prefs(C, prefs)
+  local name = "chart_" .. tf
+  local s, now = state.src[name], now_sec()
+  if s.last_ok == 0 or s.fails > 0 or (now > 0 and now - s.last_ok >= SLOW_INTERVAL_SEC[name]) then
+    fetch(name)
+  end
+end
+
+-- First failure message among the sources the scheduler runs, for the bottom line.
+local function first_error()
+  for _, name in ipairs(active_sources()) do
+    if state.src[name].error then return state.src[name].error end
+  end
 end
 
 -- Freshness flag per block, for the renderer.
@@ -780,8 +1225,13 @@ local function build_view()
   local src = state.src
   return {
     refresh_label = select(2, refresh_option()).label,
+    error = state.status or first_error(),
+    clock = clock_text(),
+    chart_tf = prefs.chart_tf,
     flags = {
+      chart = Api.health(src["chart_" .. prefs.chart_tf], state.chart[prefs.chart_tf] ~= nil),
       market = Api.health(src.market, state.market.BTCUSDT ~= nil),
+      trend = Api.health(src.trend, state.trend.BTCUSDT ~= nil),
       xmr = Api.health(src.xmr, state.market[Market.XMR_SYMBOL] ~= nil),
       global = Api.health(src.global, state.global_stats.market_cap ~= nil),
       fng = Api.health(src.fng, state.sentiment.value ~= nil),
@@ -796,6 +1246,9 @@ function on_load(c)
     Storage.load_cache(C, state)
     local saved = Storage.load_prefs(C)
     if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
+    for _, tf in ipairs(Market.TIMEFRAMES) do
+      if saved.chart_tf == tf then prefs.chart_tf = tf end
+    end
     apply_tick()
     Api.hold_wifi(C)
     refresh_due()
@@ -805,6 +1258,7 @@ end
 
 -- Host hook: periodic tick (period set by C:set_tick). Never called in manual mode.
 function on_tick(c, dt)
+  state.status = nil
   local ok, err = pcall(refresh_due)
   if not ok then state.status = "Tick error: " .. tostring(err) end
 end
@@ -821,6 +1275,7 @@ end
 -- refresh; a tap on the left footer button cycles the auto-refresh interval.
 -- Returns true to mark the event handled.
 function on_input(c, ev)
+  state.status = nil
   local ok, err = pcall(function()
     if type(ev) ~= "table" then return end
     if ev.type == "pointer" and ev.phase == "up" then
@@ -829,6 +1284,9 @@ function on_input(c, ev)
         refresh_all()
       elseif hit == "interval" then
         cycle_refresh()
+      elseif hit then
+        local tf = hit:match("^tf:(%w+)$")
+        if tf then select_timeframe(tf) end
       end
     elseif ev.type == "key" and ev.phase ~= "up" and ev.key == "ok" then
       refresh_all()

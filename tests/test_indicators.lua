@@ -53,4 +53,29 @@ eq(I.range_position(100, 200, 300), 1, "clamped high")
 eq(I.range_position(100, 100, 100), nil, "degenerate range")
 eq(I.range_position(nil, 200, 150), nil, "missing low")
 
+-- sparkline: min at the bottom of the box, max at the top, spread across the width
+local pts, y_now = I.sparkline({10, 20, 15}, 15, 100, 50, 200, 30)
+eq(table.concat(pts, ","), "100,80,200,50,300,65", "scaled points")
+eq(y_now, 65, "current price level")
+local _, y_hi = I.sparkline({10, 20}, 30, 0, 0, 10, 30)
+eq(y_hi, 0, "current price above the series stretches the scale")
+eq(I.sparkline({5, 5}, 5, 0, 0, 10, 10)[2], 5, "flat series mid-height")
+eq(I.sparkline({1}, 1, 0, 0, 10, 10), nil, "too few values")
+eq(select(2, I.sparkline({1, 2}, nil, 0, 0, 10, 10)), nil, "no current price")
+
+-- gauge_point: left end, top, right end, clamped
+local x, y = I.gauge_point(100, 100, 40, 0)
+eq(x .. "," .. y, "60,100", "left end")
+x, y = I.gauge_point(100, 100, 40, 0.5)
+eq(x .. "," .. y, "100,60", "top")
+x, y = I.gauge_point(100, 100, 40, 2)
+eq(x .. "," .. y, "140,100", "clamped right end")
+
+-- chart_range
+local lo, hi, vmax = I.chart_range({{10, 12, 9, 11, 5}, {11, 15, 10, 14, 8}})
+eq(lo, 9, "lowest low")
+eq(hi, 15, "highest high")
+eq(vmax, 8, "largest volume")
+eq(I.chart_range({}), nil, "empty")
+
 print("test_indicators: ok")

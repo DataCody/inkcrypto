@@ -14,7 +14,7 @@ local SETTINGS_FILE = "settings.txt"
 local PREFS_FILE = "prefs.json"
 
 -- Data tables of the app state that are persisted as-is.
-local CACHED_TABLES = {"market", "global_stats", "sentiment"}
+local CACHED_TABLES = {"market", "global_stats", "sentiment", "trend", "chart"}
 
 -- Restore the cache into `state` (mutates it). Leaves `state` untouched on any error.
 -- Per-source freshness (`state.src[name].last_ok` epoch seconds, `.stamp` "HH:MM")

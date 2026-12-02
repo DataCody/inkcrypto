@@ -12,9 +12,10 @@ local WIFI_KEEP_MS = 5 * 60 * 1000
 local TIMEOUT_MS = 20000
 
 local BINANCE_URL = "https://data-api.binance.vision/api/v3/ticker/24hr?symbols="
+local BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 local COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
 local COINGECKO_XMR_URL = "https://api.coingecko.com/api/v3/coins/markets"
-  .. "?vs_currency=usd&ids=monero&price_change_percentage=24h"
+  .. "?vs_currency=usd&ids=monero&price_change_percentage=24h&sparkline=true"
 local FNG_URL = "https://api.alternative.me/fng/?limit=1"
 
 -- Percent-encode everything except unreserved URL characters.
@@ -117,6 +118,27 @@ function M.fetch_tickers(C, symbols, done)
   for i, s in ipairs(symbols) do parts[i] = '"' .. s .. '"' end
   local url = BINANCE_URL .. url_encode("[" .. table.concat(parts, ",") .. "]")
   M.request_json(C, url, {["User-Agent"] = USER_AGENT}, done)
+end
+
+-- Binance candles for one symbol, e.g. ("BTCUSDT", "1h", 24).
+function M.fetch_klines(C, symbol, interval, limit, done)
+  local url = string.format("%s?symbol=%s&interval=%s&limit=%d", BINANCE_KLINES_URL, symbol, interval, limit)
+  M.request_json(C, url, {["User-Agent"] = USER_AGENT}, done)
+end
+
+-- Candles for several symbols (queued, one request at a time).
+-- done({[symbol] = raw_payload}) when at least one succeeded, else done(nil, first_error).
+function M.fetch_klines_many(C, symbols, interval, limit, done)
+  local results, pending, first_err = {}, #symbols, nil
+  for _, symbol in ipairs(symbols) do
+    M.fetch_klines(C, symbol, interval, limit, function(data, err)
+      if data then results[symbol] = data else first_err = first_err or err end
+      pending = pending - 1
+      if pending == 0 then
+        if next(results) then done(results) else done(nil, first_err) end
+      end
+    end)
+  end
 end
 
 -- CoinGecko global market stats. `key` is the optional Demo API key.

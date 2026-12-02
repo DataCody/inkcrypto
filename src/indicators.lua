@@ -71,4 +71,45 @@ function M.fmt_dominance(v)
   return string.format("%.1f%%", n)
 end
 
+-- Line chart of `values` inside the box (x, y, w, h), scaled so that both the series
+-- and `current` fit. Returns the flat point list {x1, y1, x2, y2, ...} and the y of
+-- `current` (for a reference line). A flat series is drawn mid-height.
+-- nil with fewer than 2 values.
+function M.sparkline(values, current, x, y, w, h)
+  if type(values) ~= "table" or #values < 2 then return nil end
+  local lo, hi = math.huge, -math.huge
+  for _, v in ipairs(values) do
+    lo, hi = math.min(lo, v), math.max(hi, v)
+  end
+  current = tonumber(current)
+  if current then lo, hi = math.min(lo, current), math.max(hi, current) end
+  local span, n, pts = hi - lo, #values, {}
+  local function scale(v)
+    return math.floor((span > 0 and (y + h - (v - lo) / span * h) or (y + h / 2)) + 0.5)
+  end
+  for i, v in ipairs(values) do
+    pts[#pts + 1] = math.floor(x + (i - 1) * w / (n - 1) + 0.5)
+    pts[#pts + 1] = scale(v)
+  end
+  return pts, current and scale(current) or nil
+end
+
+-- Extremes of a candle list (see market.parse_candles): lowest low, highest high,
+-- largest volume. nil for an empty list.
+function M.chart_range(candles)
+  if type(candles) ~= "table" or #candles == 0 then return nil end
+  local lo, hi, vmax = math.huge, -math.huge, 0
+  for _, c in ipairs(candles) do
+    lo, hi, vmax = math.min(lo, c[3]), math.max(hi, c[2]), math.max(vmax, c[5])
+  end
+  return lo, hi, vmax
+end
+
+-- Point on a half-circle gauge centred at (cx, cy): frac 0 is the left end,
+-- 0.5 the top, 1 the right end. Returns integer x, y.
+function M.gauge_point(cx, cy, r, frac)
+  local angle = math.pi * (1 - math.max(0, math.min(1, frac)))
+  return math.floor(cx + r * math.cos(angle) + 0.5), math.floor(cy - r * math.sin(angle) + 0.5)
+end
+
 return M
