@@ -15,15 +15,42 @@ M.ASSETS = {
   {symbol = "BTCUSDT", name = "BTC", full = "Bitcoin"},
   {symbol = "ETHUSDT", name = "ETH", full = "Ethereum"},
   {symbol = "SOLUSDT", name = "SOL", full = "Solana"},
-  {symbol = "XMRUSDT", name = "XMR", full = "Monero"},
+  {symbol = "XRPUSDT", name = "XRP", full = "XRP"},
 }
+
+M.CHOICES = {
+  M.ASSETS[1], M.ASSETS[2], M.ASSETS[3], M.ASSETS[4],
+  {symbol = "BNBUSDT", name = "BNB"}, {symbol = "DOGEUSDT", name = "DOGE"},
+  {symbol = "ADAUSDT", name = "ADA"}, {symbol = "AVAXUSDT", name = "AVAX"},
+  {symbol = "LINKUSDT", name = "LINK"}, {symbol = "XMRUSDT", name = "XMR"},
+  {symbol = "TRXUSDT", name = "TRX"}, {symbol = "BCHUSDT", name = "BCH"},
+  {symbol = "LTCUSDT", name = "LTC"}, {symbol = "SUIUSDT", name = "SUI"},
+  {symbol = "DOTUSDT", name = "DOT"}, {symbol = "UNIUSDT", name = "UNI"},
+  {symbol = "AAVEUSDT", name = "AAVE"}, {symbol = "ATOMUSDT", name = "ATOM"},
+  {symbol = "NEARUSDT", name = "NEAR"}, {symbol = "ETCUSDT", name = "ETC"},
+  {symbol = "FILUSDT", name = "FIL"}, {symbol = "APTUSDT", name = "APT"},
+  {symbol = "SHIBUSDT", name = "SHIB"}, {symbol = "PEPEUSDT", name = "PEPE"},
+  {symbol = "ZECUSDT", name = "ZEC"},
+  {symbol = "ZAMAUSDT", name = "ZAMA"}, {symbol = "PAXGUSDT", name = "PAXG"},
+  {symbol = "XAUTUSDT", name = "XAUT"}, {symbol = "HYPEUSDT", name = "HYPE"},
+  {symbol = "ONDOUSDT", name = "ONDO"}, {symbol = "RENDERUSDT", name = "RENDER"},
+  {symbol = "TAOUSDT", name = "TAO"}, {symbol = "ARBUSDT", name = "ARB"},
+  {symbol = "OPUSDT", name = "OP"}, {symbol = "POLUSDT", name = "POL"},
+  {symbol = "INJUSDT", name = "INJ"}, {symbol = "PENDLEUSDT", name = "PENDLE"},
+  {symbol = "ENAUSDT", name = "ENA"}, {symbol = "JUPUSDT", name = "JUP"},
+  {symbol = "SKYUSDT", name = "SKY"},
+}
+
+function M.asset(symbol)
+  for _, asset in ipairs(M.CHOICES) do if asset.symbol == symbol then return asset end end
+end
 
 -- Symbols requested from Binance in a single 24h ticker call.
 M.BINANCE_SYMBOLS = {"BTCUSDT", "ETHUSDT", "SOLUSDT"}
 
 -- Candle sizes offered on the BTC chart, shortest first. The chart always shows the
 -- last CHART_CANDLES candles of the chosen size.
-M.TIMEFRAMES = {"1h", "4h", "1d"}
+M.TIMEFRAMES = {"1h", "1d", "1y"}
 M.CHART_CANDLES = 48
 
 -- Key under which the CoinGecko XMR quote is stored in the market table.
@@ -98,6 +125,44 @@ function M.parse_candles(data)
     end
   end
   if #out < 2 then return nil end
+  return out
+end
+
+function M.parse_kraken_candles(data, limit)
+  if type(data) ~= "table" or type(data.error) ~= "table" or #data.error > 0 or type(data.result) ~= "table" then return nil end
+  local rows
+  for key, value in pairs(data.result) do
+    if key ~= "last" and type(value) == "table" then rows = value; break end
+  end
+  if not rows then return nil end
+  local out = {}
+  for i = math.max(1, #rows - limit + 1), #rows do
+    local k = rows[i]
+    if type(k) == "table" then
+      local o, h, l, c, v = tonumber(k[2]), tonumber(k[3]), tonumber(k[4]), tonumber(k[5]), tonumber(k[7])
+      if o and h and l and c and v then out[#out + 1] = {o, h, l, c, v} end
+    end
+  end
+  if #out < 2 then return nil end
+  return out
+end
+
+-- Combine daily candles into groups of up to seven, keeping the newest group aligned.
+function M.aggregate_weekly(candles)
+  local out = {}
+  local first = (#candles - 1) % 7 + 1
+  local start = 1
+  while start <= #candles do
+    local finish = start == 1 and first or math.min(start + 6, #candles)
+    local candle = {candles[start][1], candles[start][2], candles[start][3], candles[finish][4], 0}
+    for i = start, finish do
+      candle[2] = math.max(candle[2], candles[i][2])
+      candle[3] = math.min(candle[3], candles[i][3])
+      candle[5] = candle[5] + candles[i][5]
+    end
+    out[#out + 1] = candle
+    start = finish + 1
+  end
   return out
 end
 

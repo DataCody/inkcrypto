@@ -46,6 +46,10 @@ local TABS_X = RIGHT - (#Market.TIMEFRAMES * TAB_W + (#Market.TIMEFRAMES - 1) * 
 
 -- What a pointer release at (x, y) hits: "refresh", "interval", "tf:<timeframe>" or nil.
 function M.hit_test(x, y)
+  if x >= 0 and x < 110 and y >= 510 and y <= 546 then return "chart_asset" end
+  if x >= 0 and x < 82 and y >= 198 and y < 342 then
+    return "asset:" .. (math.floor((y - 198) / 36) + 1)
+  end
   if y >= BUTTON_MIN_Y then
     return x >= REFRESH_MIN_X and "refresh" or "interval"
   end
@@ -86,6 +90,21 @@ end
 -- Text centred on `cx`.
 local function text_center(ui, cx, y, s, size)
   text(ui, math.floor(cx - text_width(ui, s, size) / 2), y, s, size)
+end
+
+-- Draw the selector mark as lines so it does not depend on font glyph coverage.
+local function select_mark(ui, x, y)
+  ui.g:line(x, y, x + 6, y)
+  ui.g:line(x + 1, y + 1, x + 5, y + 1)
+  ui.g:line(x + 2, y + 2, x + 4, y + 2)
+  ui.g:line(x + 3, y + 3, x + 3, y + 3)
+end
+
+local function selectable_center(ui, cx, y, label, size)
+  local w = text_width(ui, label, size)
+  local x = math.floor(cx - (w + 10) / 2)
+  text(ui, x, y, label, size)
+  select_mark(ui, x + w + 3, y + 8)
 end
 
 local function rule(ui, y)
@@ -157,8 +176,24 @@ end
 -- Header -------------------------------------------------------------------------
 
 local function draw_header(ui, view)
-  text(ui, LEFT, 6, "INKCRYPTO", "large")
-  text(ui, LEFT, 38, "DIGITAL ASSET MONITOR", "small")
+  -- Compact coin-and-candles mark, drawn at device resolution for legibility.
+  local cx, cy = LEFT + 24, 30
+  for _, radius in ipairs({22, 21, 20}) do
+    local points = {}
+    for i = 0, 32 do
+      local angle = 2 * math.pi * i / 32
+      points[#points + 1] = math.floor(cx + radius * math.cos(angle) + 0.5)
+      points[#points + 1] = math.floor(cy + radius * math.sin(angle) + 0.5)
+    end
+    ui.g:polyline(points)
+  end
+  ui.g:line(cx - 10, cy + 8, cx - 10, cy - 3)
+  ui.g:rect(cx - 12, cy, 5, 5)
+  ui.g:line(cx, cy + 7, cx, cy - 7)
+  ui.g:rect(cx - 2, cy - 4, 5, 8, {fill = true})
+  ui.g:line(cx + 10, cy + 2, cx + 10, cy - 11)
+  ui.g:rect(cx + 8, cy - 8, 5, 7)
+  text(ui, LEFT + 54, 16, "InkCrypto", "large")
   text_right(ui, RIGHT, 8, "USD / USDT", "small")
   -- Time of this redraw: it does not tick on its own, see the update times below.
   if view.clock then text_right(ui, RIGHT, 32, view.clock, "medium") end
@@ -180,7 +215,7 @@ local function draw_global(ui, state, flags)
   end
   ui.g:line(164, 70, 164, 112)
   ui.g:line(322, 70, 322, 112)
-  text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small")
+  if flags.global then text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small") end
   rule(ui, 140)
 end
 
@@ -194,7 +229,8 @@ local SPARK_X = TREND_CX - SPARK_W / 2
 
 local function draw_watch_row(ui, state, asset, top)
   local q = state.market[asset.symbol] or {}
-  text_center(ui, ASSET_CX, top + 4, asset.name, "medium")
+  local asset_font = #asset.name > 4 and "small" or "medium"
+  selectable_center(ui, ASSET_CX, top + 4, asset.name, asset_font)
   text_center(ui, PRICE_CX, top + 4, Market.fmt_price(q.price), "medium")
 
   -- Arrow + percentage, centred as one unit.
@@ -210,7 +246,12 @@ local function draw_watch_row(ui, state, asset, top)
   local series = state.trend[asset.symbol] or q.spark
   local pts, y_now = Indicators.sparkline(series, q.price, SPARK_X, top + 6, SPARK_W, 22)
   dashed(ui, SPARK_X, SPARK_X + SPARK_W, y_now or top + 17)
-  if pts then ui.g:polyline(pts) end
+  if pts then
+    ui.g:polyline(pts)
+    local thicker = {}
+    for i, value in ipairs(pts) do thicker[i] = value + (i % 2 == 0 and 1 or 0) end
+    ui.g:polyline(thicker)
+  end
 end
 
 -- Which sources are not fresh, e.g. "Binance (cached) | XMR (loading)"; nil when all are fine.
@@ -225,7 +266,7 @@ local function watch_sources(flags)
   return table.concat(parts, " | ")
 end
 
-local function draw_watch(ui, state, flags)
+local function draw_watch(ui, state, flags, assets)
   text(ui, LEFT, 146, "MARKET WATCH", "medium")
   local sources = watch_sources(flags)
   if sources then text_right(ui, RIGHT, 150, sources, "small") end
@@ -235,10 +276,10 @@ local function draw_watch(ui, state, flags)
   text_center(ui, CHANGE_CX, 172, "24H", "small")
   text_center(ui, TREND_CX, 172, "TREND", "small")
   rule(ui, 194)
-  for i, asset in ipairs(Market.ASSETS) do
+  for i, asset in ipairs(assets) do
     local top = WATCH_TOP + (i - 1) * WATCH_ROW
     draw_watch_row(ui, state, asset, top)
-    if i < #Market.ASSETS then rule(ui, top + WATCH_ROW - 4) end
+    if i < #assets then rule(ui, top + WATCH_ROW - 4) end
   end
 end
 
@@ -273,7 +314,13 @@ local function draw_btc_range(ui, state, flags)
   if pos and pos > 0 then
     ui.g:rect(RANGE_X + 2, 442, math.max(2, math.floor((RIGHT - RANGE_X - 4) * pos)), 12, {fill = true})
   end
-  text(ui, RANGE_X, 462, "CURRENT " .. Market.fmt_price(btc.price), "small")
+  if pos then
+    local marker_x = RANGE_X + 2 + math.floor((RIGHT - RANGE_X - 4) * pos)
+    ui.g:line(marker_x - 4, 462, marker_x + 4, 462)
+    ui.g:line(marker_x - 4, 462, marker_x, 457)
+    ui.g:line(marker_x + 4, 462, marker_x, 457)
+  end
+  text(ui, RANGE_X, 466, "CURRENT " .. Market.fmt_price(btc.price), "small")
   -- text(ui, RANGE_X, 486, source_label("Binance", flags.market), "small")
   local flag = flag_label(flags.market)
   if flag then text(ui, RANGE_X, 486, "Binance " .. flag, "small") end
@@ -308,7 +355,7 @@ local function draw_candles(ui, candles)
     end
     if vmax > 0 and v > 0 then
       local vh = math.max(1, math.floor(v / vmax * (VOL_H - 2)))
-      ui.g:rect(cx - 2, PLOT_BOTTOM - 2 - vh, 5, vh, {fill = true})
+      ui.g:rect(cx - 2, PLOT_BOTTOM - 2 - vh, 5, vh, cl < o and {fill = true} or nil)
     end
   end
   -- Price axis: highest high, middle, lowest low.
@@ -332,12 +379,14 @@ end
 local function draw_chart(ui, state, view)
   rule(ui, 510)
   -- text(ui, LEFT, TAB_Y, "BTC PRICE CHART", "medium")
-  text(ui, LEFT, TAB_Y, "BTC", "medium")
+  text(ui, LEFT, TAB_Y, view.chart_asset.name, "medium")
+  local title_width = text_width(ui, view.chart_asset.name, "medium")
+  select_mark(ui, LEFT + title_width + 4, TAB_Y + 8)
   -- Only a problem is worth a word here.
-  if view.flags.chart then text(ui, 80, TAB_Y + 4, "(" .. view.flags.chart .. ")", "small") end
+  if view.flags.chart then text(ui, math.max(80, LEFT + title_width + 16), TAB_Y + 4, "(" .. view.flags.chart .. ")", "small") end
   draw_tabs(ui, view.chart_tf)
   ui.g:rect(PLOT_X0, PLOT_TOP, RIGHT - PLOT_X0, PLOT_BOTTOM - PLOT_TOP)
-  local candles = state.chart[view.chart_tf]
+  local candles = state.chart[view.chart_key]
   if candles and #candles >= 2 then
     draw_candles(ui, candles)
   else
@@ -366,7 +415,7 @@ local function draw_footer(ui, state, view)
   if view.error then
     text(ui, LEFT, 728, view.error, "small")
   else
-    text(ui, LEFT, 728, "Global " .. (state.src.global.stamp or "--:--"), "small")
+    text(ui, LEFT, 728, "Refreshed at " .. (state.src.global.stamp or "--:--"), "small")
   end
   draw_button(ui, LEFT, BUTTON_Y, LEFT_BUTTON_W, BUTTON_H, view.refresh_label)
   draw_button(ui, RIGHT_BUTTON_X, BUTTON_Y, RIGHT - RIGHT_BUTTON_X, BUTTON_H, "REFRESH")
@@ -376,9 +425,38 @@ end
 function M.draw(g, fonts, state, view)
   local ui = {g = g, fonts = fonts}
   g:clear(0)
+  if view.selecting then
+    local title = view.selecting == "chart" and "SELECT CHART ASSET" or ("SELECT ASSET FOR ROW " .. view.selecting)
+    text(ui, LEFT, 20, title, "medium")
+    local pages = math.ceil(#Market.CHOICES / 10)
+    text(ui, LEFT, 54, "Tap an asset     Page " .. view.asset_page .. "/" .. pages, "small")
+    for i = 1, 10 do
+      local asset = Market.CHOICES[(view.asset_page - 1) * 10 + i]
+      if not asset then break end
+      local y = 90 + (i - 1) * 58
+      ui.g:rect(LEFT, y, RIGHT - LEFT, 48)
+      text(ui, LEFT + 14, y + 12, asset.name, "medium")
+      if view.selecting ~= "chart" then
+        for row, selected in ipairs(view.assets) do
+          if selected.symbol == asset.symbol then
+            local label = row == view.selecting and "CURRENT" or ("ROW " .. row)
+            text_right(ui, RIGHT - 14, y + 15, label, "small")
+            break
+          end
+        end
+      end
+    end
+    ui.g:rect(LEFT, 690, 135, 42)
+    text_center(ui, 85, 700, "PREV", "medium")
+    ui.g:rect(173, 690, 135, 42)
+    text_center(ui, 240, 700, "CANCEL", "medium")
+    ui.g:rect(328, 690, 134, 42)
+    text_center(ui, 395, 700, "NEXT", "medium")
+    return
+  end
   draw_header(ui, view)
   draw_global(ui, state, view.flags)
-  draw_watch(ui, state, view.flags)
+  draw_watch(ui, state, view.flags, view.assets)
   rule(ui, 340)
   draw_sentiment(ui, state, view.flags)
   draw_btc_range(ui, state, view.flags)

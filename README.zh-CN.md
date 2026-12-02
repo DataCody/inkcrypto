@@ -1,0 +1,165 @@
+# InkCrypto 0.1.0
+
+[English](README.md) · 简体中文
+
+运行在 Xteink X4 Pro（XTOS Licorice）上的加密货币行情 Lua InkApp，黑白低填充的电子墨水界面。目前是源码原型，尚未在真机验证。
+
+![InkCrypto 模拟器产品截图](docs/screenshot.png)
+
+*截图来自模拟器的实时行情，价格仅作展示。*
+
+![自选币种列表及行号标记](docs/asset-picker.png)
+
+*自选列表中，CURRENT 表示当前行的币种，ROW 1–4 表示行情表中已选择的其他币种。*
+
+## 功能
+
+各来源独立刷新、独立失败：
+
+| 区块 | 来源 | 刷新 |
+| --- | --- | --- |
+| 自选币种价格、BTC 24h 区间 | Binance 公共行情 REST（USDT 计价，作为 USD 的近似） | 手动 / 1 分钟（默认）/ 5 分钟，点击底部左侧按钮切换并记住 |
+| 自选币种的 24 小时走势线及图表 K 线（XMR 除外） | Binance `/klines` | 每 30 分钟 |
+| XMR 图表 K 线与成交量 | Kraken XMR/USD OHLC | 每 30 分钟 |
+| XMR 价格与走势线（选中时，`sparkline_in_7d` 的最后 24 小时） | CoinGecko `/coins/markets` | 每 30 分钟 |
+| 总市值、24h 成交额、BTC 占比 | CoinGecko `/global` | 每 30 分钟 |
+| 恐惧与贪婪指数 | Alternative.me | 每 1 小时 |
+
+- **新鲜度**：底部 `Refreshed at` 显示全市场数据最近一次成功更新时间，并不代表所有来源同时更新；出现错误时会显示错误信息。
+- **失败隔离**：某个来源失败时保留它的最近缓存，只在对应区块标注 `(cached)`（有旧数据）或 `(unavailable)`（从未成功），其余区块不受影响；失败的来源按 1 → 2 → 4 … 分钟（上限 15 分钟）退避重试。
+- **手动刷新**（点 `[ REFRESH ]` 或按 OK 键）会强制刷新全部来源一次，无视常规间隔与退避（同一来源 10 秒内不重复请求）。
+- 选择手动模式后，自动 tick 停止；其他来源的定时刷新和失败重试也需要手动触发。
+- 点击行情表中的币种名称可为该行选择资产，使用 PREV / NEXT 翻页；当前提供 40 个币种，默认 BTC / ETH / SOL / XRP，选择自动保存。列表以 CURRENT 标记当前行、以 ROW 1–4 标记其他行；选中其他行已有的币种会交换两行。点击图表名称也可选择币种，图表选择独立保存，缓存按币种和周期区分；BTC 区间始终显示 BTC。
+- 界面自上而下：页眉（logo、币对、最近一次重绘时间）→ 全市场三栏（市值 / 成交额 / BTC 占比）→ 行情表（ASSET / LAST PRICE / 24H / TREND 四列；走势线中的虚线为当前价）→ 左右并排的恐惧贪婪仪表盘与 BTC 24h 区间条 → 可选币种的 K 线图（蜡烛与成交量同在一个图框内，1H / 1D / 1Y 可点击切换；1Y 将最近 365 根日 K 线按每 7 根汇总）→ 底部更新时间与按钮。
+- 本地 JSON 缓存，启动即显示上次数据。
+- 页眉时间由设备时钟提供，显示最近一次重绘的时间，不会自己走；应用不显示时区。
+- 宿主每帧最多执行约 1024 条绘图命令，超出会被静默丢弃；新增图形时注意控制命令数量，用 `polyline` 合并。
+- 密钥：仅 CoinGecko 可选使用 Demo key；Binance 与 Alternative.me 的公开读接口无需密钥。
+
+## 目录结构
+
+```
+inkcrypto/
+├── manifest.json        应用清单（app_id、API 版本、net 权限、入口）
+├── index.lua            打包产物，由 bundle.py 生成 —— 不要手改
+├── bundle.py            把 src/*.lua 合并为单文件 index.lua
+├── assets/icon.png      应用图标
+├── src/
+│   ├── main.lua         应用状态、各来源调度（间隔 / 退避 / 强制刷新）、宿主钩子
+│   ├── api.lua          网络层：JSON GET（超时、HTTP 错误）、各数据源接口、退避、新鲜度标记
+│   ├── market.lua       资产列表、行情解析、价格 / 涨跌幅格式化
+│   ├── indicators.lua   全市场数据与恐惧贪婪指数解析、情绪标签、BTC 区间位置、大数格式化
+│   ├── storage.lua      缓存（market.json）、偏好（prefs.json）、CoinGecko key（settings.txt）
+│   └── renderer.lua     按来源分区绘制、新鲜度提示、底部按钮命中检测
+└── tests/               纯 Lua 单元测试
+```
+
+模块依赖：`main` → `api` / `market` / `indicators` / `storage` / `renderer`；`renderer` → `market` / `indicators`。`market` 与 `indicators` 是不依赖设备 API 的纯模块，可直接用普通 Lua 测试。
+
+设备端没有基于文件的 `require`，因此 **运行的是 `index.lua`**，它由 `bundle.py` 把 `src/` 内的模块打进一个文件。修改 `src/` 后必须重新生成：
+
+```bash
+python3 bundle.py
+```
+
+### 运行流程
+
+1. `on_load`：读取缓存与偏好 → 按偏好设置 `C:set_tick(ms)`（手动模式为 0，即不 tick）→ 保持 Wi-Fi → 立即拉取到期的来源。
+2. 宿主按 tick 周期调用 `on_tick(c, dt)`（**不是** `on_input` 的 `tick` 事件）：价格每个 tick 刷新；XMR、全市场指标、恐惧贪婪指数仅在各自间隔到期后请求；失败的来源按退避时间重试。
+3. 请求完成后写入缓存并 `invalidate`，触发 `on_draw` 重绘。电子墨水屏只在数据到达或用户操作时重绘。
+4. `on_leave`：释放 Wi-Fi 保持。
+
+## 测试
+
+需要本机安装 Lua（`brew install lua`）。先重新打包，再在项目根目录运行：
+
+```bash
+python3 bundle.py
+lua tests/test_api.lua
+lua tests/test_market.lua
+lua tests/test_indicators.lua
+lua tests/test_app.lua
+```
+
+`test_app.lua` 用假设备对象跑完整的 `index.lua`，覆盖 `on_tick` 调度、单来源失败隔离、退避、手动强制刷新与刷新间隔切换。
+
+> `tests/` 下的 `.lua` 文件会被 `xtpack.py` 一并打进 `.xtapp`（体积很小，不会被执行）。如介意，打包前可临时移走该目录。
+
+## 在 inkemu 模拟器中测试
+
+先 `python3 bundle.py`，再在项目根目录运行（`--state` 指到临时目录，避免在项目里生成 `.emu/`）：
+
+```bash
+# 实时联网，一次性脚本，截图到 /tmp/emu_out
+inkemu run . --net live --fresh --state /tmp/emu_state --steps "wait 130s; shot; log" --out /tmp/emu_out
+
+# 带窗口手动操作（点击底部按钮、观察 tick）
+inkemu window . --net live --fresh --state /tmp/emu_state
+
+# 模拟全部来源失败（无 fixture 时每个请求都失败），检查 "(unavailable)" 显示
+inkemu run . --net replay --fresh --state /tmp/emu_state --fixtures /tmp/nofix --steps "wait 5s; shot" --out /tmp/emu_out
+```
+
+模拟器使用虚拟时间，`wait 130s` 会立即快进，可用来验证 1 分钟 tick。
+
+**设备只允许同时进行一个 HTTP 请求**：第二个 `net:request` 会返回 `nil, "busy"` 且不会触发回调。因此 `api.lua` 把请求排成队列依次发出，不要在其它地方直接调用 `C.net:request`。
+
+## 固件 / API
+
+`manifest.json` 声明 `api: "2.26"` 与 `net` 权限。社区逆向的 API 说明指出 Licorice build 26111201 提供 API 2.26。安装前请在 设置 > 关于 中确认固件版本；API 细节可能随固件变化。
+
+## CoinGecko Demo API Key（推荐）
+
+在 CoinGecko Developer Dashboard 免费创建 Demo key，然后在设备上创建：
+
+`XTApps/inkcrypto/files/settings.txt`
+
+内容：
+
+```
+cg_demo_key=YOUR_DEMO_KEY
+```
+
+应用会通过 `x-cg-demo-api-key` 请求头发送。不要公开该文件，也不要把 key 提交到 Git。
+
+不配置 key 时仍会尝试请求 CoinGecko，但可能被限流或拒绝。30 分钟的刷新间隔可让 Demo 套餐用量保持在较低水平。
+
+## Mac 构建环境
+
+```bash
+brew install git python@3.12
+mkdir -p ~/Projects && cd ~/Projects
+git clone https://github.com/omer-faruq-xteink/touch-licorice-apps.git
+cd touch-licorice-apps
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip cryptography
+```
+
+把本 `inkcrypto/` 目录复制到上游仓库的 `apps/` 下，生成并打包：
+
+```bash
+cp -R /path/to/inkcrypto ./apps/inkcrypto
+python apps/inkcrypto/bundle.py
+python xtpack.py apps/inkcrypto
+```
+
+产物位于 `dist/`（以打包器实际输出为准）。
+
+也可以把该目录并入上游仓库后运行 `python build_all.py`，它会自动先执行各应用的 `bundle.py`。
+
+## 安装
+
+1. 将 X4 Pro 切到 USB 模式，把 `inkcrypto.xtapp` 复制到 SD 卡根目录。
+2. 安全弹出并退出 USB 模式。
+3. 在阅读器中打开 All Files，点击 `inkcrypto.xtapp` 并确认 Install。
+4. 如看不到 Ink App：设置 > 关于 > 快速连点 Model 十次。
+5. 抽屉 > Ink App > InkCrypto。
+
+## 注意事项
+
+- 这是源码原型，不是已验证的 `.xtapp` 二进制，必须用上游打包器打包。
+- 尚未在实体设备上运行。请在你的固件上确认 `on_tick` 能按 `set_tick` 的周期送达，并检查各区块文字没有超出 480 px 宽度（字体宽度只能在真机上确认）；若不会自动 tick，可选择“手动”模式。
+- Binance 的自选币种是 USDT 计价的交易所价格，不是综合 USD 指数，USDT 可能略微偏离 USD；XMR 行情表来自 CoinGecko，图表来自 Kraken XMR/USD，价格可能不同。
+- CoinGecko 市场数据与 Binance 行情来源不同，数值可能不一致。
+- 请勿将本应用用作交易或下单系统。

@@ -126,6 +126,14 @@ function M.fetch_klines(C, symbol, interval, limit, done)
   M.request_json(C, url, {["User-Agent"] = USER_AGENT}, done)
 end
 
+-- Kraken XMR/USD candles include base-asset volume at field 7.
+function M.fetch_xmr_candles(C, interval, count, done)
+  local minutes = interval == "1h" and 60 or 1440
+  local since = math.max(0, math.floor(epoch(C) - count * minutes * 60))
+  local url = string.format("https://api.kraken.com/0/public/OHLC?pair=XMRUSD&interval=%d&since=%d", minutes, since)
+  M.request_json(C, url, {["User-Agent"] = USER_AGENT}, done)
+end
+
 -- Candles for several symbols (queued, one request at a time).
 -- done({[symbol] = raw_payload}) when at least one succeeded, else done(nil, first_error).
 function M.fetch_klines_many(C, symbols, interval, limit, done)

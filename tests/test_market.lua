@@ -59,6 +59,20 @@ eq(M.parse_coingecko_market(nil), nil, "nil payload")
 
 -- parse_klines: close is index 5 (a string); needs at least 2 usable candles
 local c = M.parse_klines({{1, "o", "h", "l", "100.5"}, {2, "o", "h", "l", "101"}, "junk"})
+local daily = {}
+for i = 1, 8 do daily[i] = {i, i + 2, i - 1, i + 1, i} end
+local weekly = M.aggregate_weekly(daily)
+local kraken = M.parse_kraken_candles({error = {}, result = {XXMRZUSD = {{1, "1", "4", "1", "3", "2", "9", 1}, {2, "3", "5", "2", "4", "3", "7", 1}}, last = 2}}, 48)
+eq(kraken[1][5], 9, "Kraken volume uses field seven")
+eq(kraken[2][4], 4, "Kraken closing price")
+eq(M.parse_kraken_candles({error = {"unknown pair"}, result = {}}, 48), nil, "Kraken error rejected")
+eq(#weekly, 2, "weekly groups")
+eq(weekly[1][1], 1, "partial first group")
+eq(weekly[2][1], 2, "weekly open")
+eq(weekly[2][2], 10, "weekly high")
+eq(weekly[2][3], 1, "weekly low")
+eq(weekly[2][4], 9, "weekly close")
+eq(weekly[2][5], 35, "weekly volume")
 eq(#c, 2, "two closes")
 eq(c[1], 100.5, "oldest first")
 eq(M.parse_klines({{1, "o", "h", "l", "100"}}), nil, "single candle")
