@@ -421,6 +421,41 @@ local function draw_footer(ui, state, view)
   draw_button(ui, RIGHT_BUTTON_X, BUTTON_Y, RIGHT - RIGHT_BUTTON_X, BUTTON_H, "REFRESH")
 end
 
+-- A second, inset frame marks the target that the side-key OK action will use.
+-- It is intentionally drawn last so it remains visible over ordinary rules.
+local function focus_frame(ui, x, y, w, h)
+  ui.g:rect(x, y, w, h)
+  ui.g:rect(x + 2, y + 2, w - 4, h - 4)
+end
+
+local function draw_focus(ui, view)
+  if view.selecting then
+    local row = tonumber(view.picker_focus)
+    if row then focus_frame(ui, LEFT + 2, 90 + (row - 1) * 58 + 2, RIGHT - LEFT - 4, 44) end
+    return
+  end
+  local hit = view.focus
+  if not hit then return end
+  local row = hit:match("^asset:(%d+)$")
+  local tf = hit:match("^tf:(%w+)$")
+  if row then
+    focus_frame(ui, LEFT, WATCH_TOP + (tonumber(row) - 1) * WATCH_ROW, 64, 30)
+  elseif hit == "chart_asset" then
+    focus_frame(ui, LEFT - 2, TAB_Y - 2, 114, TAB_H + 4)
+  elseif tf then
+    for i, value in ipairs(Market.TIMEFRAMES) do
+      if value == tf then
+        focus_frame(ui, TABS_X + (i - 1) * (TAB_W + TAB_GAP) - 2, TAB_Y - 2, TAB_W + 4, TAB_H + 4)
+        break
+      end
+    end
+  elseif hit == "interval" then
+    focus_frame(ui, LEFT - 2, BUTTON_Y - 2, LEFT_BUTTON_W + 4, BUTTON_H + 4)
+  elseif hit == "refresh" then
+    focus_frame(ui, RIGHT_BUTTON_X - 2, BUTTON_Y - 2, RIGHT - RIGHT_BUTTON_X + 4, BUTTON_H + 4)
+  end
+end
+
 -- Draw the whole dashboard. May raise; the caller is expected to pcall it.
 function M.draw(g, fonts, state, view)
   local ui = {g = g, fonts = fonts}
@@ -452,6 +487,7 @@ function M.draw(g, fonts, state, view)
     text_center(ui, 240, 700, "CANCEL", "medium")
     ui.g:rect(328, 690, 134, 42)
     text_center(ui, 395, 700, "NEXT", "medium")
+    draw_focus(ui, view)
     return
   end
   draw_header(ui, view)
@@ -463,6 +499,7 @@ function M.draw(g, fonts, state, view)
   ui.g:line(MID_SPLIT, MID_TOP + 4, MID_SPLIT, 502)
   draw_chart(ui, state, view)
   draw_footer(ui, state, view)
+  draw_focus(ui, view)
 end
 
 -- Minimal fallback screen shown when M.draw fails.

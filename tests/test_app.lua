@@ -9,6 +9,7 @@ end
 
 local files, drawn, hits, fail, tick_ms, last_url, saved_prefs = {}, {}, {}, {}, nil, nil, nil
 local epoch = 100000
+local millis = 0
 -- Ordered: the klines URL also contains "binance", so it must be matched first.
 local BODIES = {
   {"klines", '{{1,"1","2","1","100","5"},{2,"1","2","1","110","6"},{3,"1","2","1","105","4"},{4,"1","2","1","105","4"},{5,"1","2","1","105","4"},{6,"1","2","1","105","4"},{7,"1","2","1","105","4"},{8,"1","2","1","105","4"}}'},
@@ -20,7 +21,10 @@ local BODIES = {
 }
 local C = {
   fonts = {},
-  clock = {now = function() return {epoch_sec = epoch, hour = 9, minute = 5} end},
+  clock = {
+    now = function() return {epoch_sec = epoch, hour = 9, minute = 5} end,
+    millis = function() return millis end,
+  },
   json = {
     decode = function(_, s) if s == "PREFS" then return saved_prefs end; return load("return " .. s)() end,
     encode = function(_, t)
@@ -161,5 +165,76 @@ assert(not screen():find("No chart data", 1, true), "XMR candles rendered")
 on_load(C)
 on_draw(C, g)
 assert(not screen():find("No chart data", 1, true), "XMR chart restored")
+
+-- Side keys: without a focus, OK retains the existing global refresh action.
+local function press(key, gap)
+  millis = millis + (gap or 600)
+  on_input(C, {type = "key", phase = "down", key = key})
+  on_input(C, {type = "key", phase = "up", key = key})
+end
+
+reset_hits(); epoch = epoch + 20
+on_input(C, {type = "key", phase = "down", key = "ok"})
+eq(hits.binance, 1, "unfocused OK refreshes")
+reset_hits()
+on_input(C, {type = "key", phase = "up", key = "ok"})
+eq(hits.binance, nil, "key release ignored")
+
+-- Down enters dashboard focus at its first touch target; OK opens its picker.
+on_input(C, {type = "key", phase = "down", key = "down"})
+on_input(C, {type = "key", phase = "down", key = "ok"})
+on_draw(C, g)
+assert(screen():find("SELECT ASSET FOR ROW 1", 1, true), "focused asset opens picker")
+
+-- Repeated events are ignored. At the last row, one more down advances a page;
+-- the new first row can then be selected with OK.
+on_input(C, {type = "key", phase = "repeat", key = "ok"})
+on_draw(C, g)
+assert(screen():find("SELECT ASSET FOR ROW 1", 1, true), "key repeat ignored")
+for _ = 1, 9 do press("down") end
+press("down")
+on_draw(C, g)
+assert(screen():find("Page 2/4", 1, true), "down at final row advances picker page")
+on_input(C, {type = "key", phase = "down", key = "ok"})
+eq(saved_prefs.assets[1], "TRXUSDT", "picker OK selects focused asset")
+
+-- At the first row, up returns to the preceding page and puts focus on its last row.
+on_input(C, {type = "key", phase = "down", key = "down"})
+on_input(C, {type = "key", phase = "down", key = "ok"})
+for _ = 1, 10 do press("down") end
+press("up")
+on_draw(C, g)
+assert(screen():find("Page 1/4", 1, true), "up at first row returns picker page")
+press("ok")
+eq(saved_prefs.assets[1], "XMRUSDT", "upwards page turn focuses the last row")
+
+-- Fast presses turn from inside a page. Duplicate down events without a
+-- release and explicit repeat events must not count as a second press.
+on_input(C, {type = "pointer", phase = "up", x = 45, y = 205})
+on_input(C, {type = "pointer", phase = "up", x = 45, y = 100})
+eq(saved_prefs.assets[1], "BTCUSDT", "reset row before double-press checks")
+press("down")
+press("ok")
+millis = millis + 600
+on_input(C, {type = "key", phase = "down", key = "down"})
+millis = millis + 30
+on_input(C, {type = "key", phase = "down", key = "down"})
+on_input(C, {type = "key", phase = "repeat", key = "down"})
+on_input(C, {type = "key", phase = "up", key = "down"})
+on_draw(C, g)
+assert(screen():find("Page 1/4", 1, true), "a held key does not turn the page")
+press("down", 120)
+on_draw(C, g)
+assert(screen():find("Page 2/4", 1, true), "double down turns to the next page")
+press("down", 120)
+on_draw(C, g)
+assert(screen():find("Page 2/4", 1, true), "a third press starts a new gesture")
+press("down")
+press("up")
+press("up", 160)
+on_draw(C, g)
+assert(screen():find("Page 1/4", 1, true), "double up turns to the previous page")
+press("ok")
+eq(saved_prefs.assets[1], "XMRUSDT", "double up focuses the previous page's last row")
 
 print("test_app: ok")

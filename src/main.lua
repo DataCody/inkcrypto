@@ -42,6 +42,8 @@ local DEFAULT_REFRESH_SEC = 60
 
 -- Ignore a forced refresh of a source that was fetched less than this long ago.
 local MANUAL_MIN_GAP_SEC = 10
+local PICKER_DOUBLE_PRESS_MS = 450
+local PICKER_KEY_DEBOUNCE_MS = 250
 
 -- Device context handed to on_load; nil until then.
 local C
@@ -74,6 +76,10 @@ local state = {
 local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
   assets = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"}}
 local selecting, asset_page, pending_assets = nil, 1, {}
+-- Keyboard focus is transient: dashboard targets use their semantic hit id and
+-- the picker uses its one-based row number.
+local focus, picker_focus = nil, nil
+local last_picker_press
 
 local function selected_assets()
   local assets = {}
@@ -321,6 +327,106 @@ local function select_timeframe(tf)
   end
 end
 
+local function dashboard_targets()
+  local targets = {}
+  for i = 1, #prefs.assets do targets[#targets + 1] = "asset:" .. i end
+  targets[#targets + 1] = "chart_asset"
+  for _, tf in ipairs(Market.TIMEFRAMES) do targets[#targets + 1] = "tf:" .. tf end
+  targets[#targets + 1] = "interval"
+  targets[#targets + 1] = "refresh"
+  return targets
+end
+
+local function move_dashboard_focus(direction)
+  local targets = dashboard_targets()
+  local index
+  for i, target in ipairs(targets) do if target == focus then index = i; break end end
+  if not index then
+    focus = direction < 0 and targets[#targets] or targets[1]
+  else
+    focus = targets[math.max(1, math.min(#targets, index + direction))]
+  end
+end
+
+local function picker_rows()
+  return math.min(10, #Market.CHOICES - (asset_page - 1) * 10)
+end
+
+local function picker_pages()
+  return math.ceil(#Market.CHOICES / 10)
+end
+
+local function move_picker_focus(c, direction)
+  local ok, now = pcall(function() return c.clock:millis() end)
+  if not ok or type(now) ~= "number" then now = nil end
+  local last = last_picker_press
+  local elapsed = now and last and last.direction == direction and now - last.time
+  if elapsed and elapsed >= 0 and elapsed < PICKER_KEY_DEBOUNCE_MS and not last.released then
+    return
+  end
+
+  local double_press = elapsed and elapsed >= 0 and elapsed <= PICKER_DOUBLE_PRESS_MS and not last.turned_page
+  local next_row = picker_focus + direction
+  local next_page = asset_page + direction
+  local at_edge = next_row < 1 or next_row > picker_rows()
+  local turn_page = (double_press or at_edge) and next_page >= 1 and next_page <= picker_pages()
+  if turn_page then
+    asset_page = next_page
+    picker_focus = direction < 0 and picker_rows() or 1
+  elseif not at_edge then
+    picker_focus = next_row
+  end
+  last_picker_press = now and {direction = direction, time = now, turned_page = turn_page or double_press}
+end
+
+local function open_picker(target)
+  selecting, asset_page, picker_focus = target, 1, 1
+  last_picker_press = nil
+  focus = nil
+end
+
+local function choose_picker_asset(row)
+  local index = (asset_page - 1) * 10 + row
+  local asset = Market.CHOICES[index]
+  if not asset then return end
+  local chart_choice = selecting == "chart"
+  if chart_choice then
+    prefs.chart_asset = asset.symbol
+  else
+    local previous = prefs.assets[selecting]
+    for i = 1, 4 do
+      if i ~= selecting and prefs.assets[i] == asset.symbol then prefs.assets[i] = previous; break end
+    end
+    prefs.assets[selecting] = asset.symbol
+  end
+  selecting, picker_focus = nil, nil
+  Storage.save_prefs(C, prefs)
+  if chart_choice then
+    select_timeframe(prefs.chart_tf)
+  else
+    for _, name in ipairs({"market", "trend"}) do
+      if state.src[name].busy then pending_assets[name] = true else fetch(name) end
+    end
+    if asset.symbol == Market.XMR_SYMBOL then fetch("xmr") end
+  end
+end
+
+-- Run one semantic dashboard action. Pointer and keyboard activation share this
+-- path so their observable behaviour remains identical.
+local function activate_target(hit)
+  if hit == "refresh" then
+    refresh_all()
+  elseif hit == "interval" then
+    cycle_refresh()
+  elseif hit then
+    local tf = hit:match("^tf:(%w+)$")
+    local row = hit:match("^asset:(%d+)$")
+    if tf then select_timeframe(tf)
+    elseif row then open_picker(tonumber(row))
+    elseif hit == "chart_asset" then open_picker("chart") end
+  end
+end
+
 -- First failure message among the sources the scheduler runs, for the bottom line.
 local function first_error()
   for _, name in ipairs(active_sources()) do
@@ -343,6 +449,8 @@ local function build_view()
     assets = selected_assets(),
     selecting = selecting,
     asset_page = asset_page,
+    focus = focus,
+    picker_focus = picker_focus,
     flags = {
       chart = Api.health(src[chart_key(prefs.chart_asset, prefs.chart_tf)], state.chart[chart_key(prefs.chart_asset, prefs.chart_tf)] ~= nil),
       market = Api.health(src.market, state.market.BTCUSDT ~= nil),
@@ -392,61 +500,60 @@ function on_draw(c, g)
   if not ok then pcall(Renderer.draw_error, g, fonts, err) end
 end
 
--- Host hook: touch / key events. A tap on [ REFRESH ] or the OK key forces a
--- refresh; a tap on the left footer button cycles the auto-refresh interval.
+-- Host hook: touch / key events. Touch keeps its existing direct activation;
+-- keys move a visible focus and OK activates it.
 -- Returns true to mark the event handled.
 function on_input(c, ev)
   state.status = nil
   local ok, err = pcall(function()
     if type(ev) ~= "table" then return end
     if ev.type == "pointer" and ev.phase == "up" then
+      focus = nil
+      last_picker_press = nil
       local x, y = tonumber(ev.x) or 0, tonumber(ev.y) or 0
       if selecting then
         if x >= 18 and x <= 462 and y >= 90 and y < 90 + 10 * 58 then
           local index = (asset_page - 1) * 10 + math.floor((y - 90) / 58) + 1
           if (y - 90) % 58 < 48 and Market.CHOICES[index] then
-            local symbol = Market.CHOICES[index].symbol
-            local chart_choice = selecting == "chart"
-            if chart_choice then
-              prefs.chart_asset = symbol
-            else
-              local previous = prefs.assets[selecting]
-              for i = 1, 4 do
-                if i ~= selecting and prefs.assets[i] == symbol then prefs.assets[i] = previous; break end
-              end
-              prefs.assets[selecting] = symbol
-            end
-            selecting = nil
-            Storage.save_prefs(C, prefs)
-            if chart_choice then
-              select_timeframe(prefs.chart_tf)
-            else
-              for _, name in ipairs({"market", "trend"}) do
-                if state.src[name].busy then pending_assets[name] = true else fetch(name) end
-              end
-              if symbol == Market.XMR_SYMBOL then fetch("xmr") end
-            end
+            choose_picker_asset(math.floor((y - 90) / 58) + 1)
           end
         elseif y >= 690 and y < 732 then
-          if x >= 18 and x <= 153 then asset_page = math.max(1, asset_page - 1)
-          elseif x >= 173 and x <= 308 then selecting = nil
-          elseif x >= 328 and x <= 462 then asset_page = math.min(math.ceil(#Market.CHOICES / 10), asset_page + 1) end
+          if x >= 18 and x <= 153 then
+            asset_page = math.max(1, asset_page - 1); picker_focus = 1
+          elseif x >= 173 and x <= 308 then
+            selecting, picker_focus = nil, nil
+          elseif x >= 328 and x <= 462 then
+            asset_page = math.min(picker_pages(), asset_page + 1); picker_focus = 1
+          end
         end
         return
       end
-      local hit = Renderer.hit_test(x, y)
-      if hit == "refresh" then
-        refresh_all()
-      elseif hit == "interval" then
-        cycle_refresh()
-      elseif hit then
-        local tf = hit:match("^tf:(%w+)$")
-        local row = hit:match("^asset:(%d+)$")
-        if tf then select_timeframe(tf) elseif row then selecting, asset_page = tonumber(row), 1
-        elseif hit == "chart_asset" then selecting, asset_page = "chart", 1 end
+      activate_target(Renderer.hit_test(x, y))
+    elseif ev.type == "key" then
+      local key = ev.key
+      if ev.phase == "repeat" then return end
+      if ev.phase == "up" then
+        local last = last_picker_press
+        if selecting and last and key == (last.direction < 0 and "up" or "down") then
+          last.released = true
+        end
+        return
       end
-    elseif ev.type == "key" and ev.phase ~= "up" and ev.key == "ok" then
-      refresh_all()
+      if selecting then
+        if key == "up" then
+          move_picker_focus(c, -1)
+        elseif key == "down" then
+          move_picker_focus(c, 1)
+        elseif key == "ok" and picker_focus then
+          choose_picker_asset(picker_focus)
+        end
+      elseif key == "up" then
+        move_dashboard_focus(-1)
+      elseif key == "down" then
+        move_dashboard_focus(1)
+      elseif key == "ok" then
+        if focus then activate_target(focus) else refresh_all() end
+      end
     end
   end)
   if not ok then state.status = "Input error: " .. tostring(err) end

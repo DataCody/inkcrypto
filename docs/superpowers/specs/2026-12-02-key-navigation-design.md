@@ -34,6 +34,9 @@ When an asset picker is open, focus is a row within the current ten-item page.
   places focus on its final row.
 - At the final available row, another `down` loads the next page when one
   exists and places focus on its first row.
+- Two presses in the same direction within 450 ms turn to the adjacent page
+  from anywhere in the list. A press that already turned a page ends the
+  gesture so the following press starts a new one.
 - `ok` selects the focused asset using the existing swap/chart-selection logic.
 
 The picker continues to support all current touch actions, including its PREV,
@@ -42,10 +45,10 @@ CANCEL and NEXT buttons.
 ## Input safety
 
 The host can issue press, release and repeat events for one physical side-key
-press. Ignore release events and suppress an otherwise duplicate identical key
-event within 250 ms. The boundary page-change is deliberately exempt: a second
-`up` at the first row or `down` at the final row turns the page, even when it
-arrives in that interval.
+press. Use `clock:millis()` to time picker presses. A release records the end of
+the press without moving focus. Ignore explicit repeats and duplicate
+same-direction presses less than 250 ms apart without a release. If the
+millisecond clock is unavailable, single presses and boundary paging still work.
 
 Unknown keys remain handled with no action. `ok` retains its current global
 refresh behaviour only while no keyboard focus exists; once focus is visible,
