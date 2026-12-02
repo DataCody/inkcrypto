@@ -101,3 +101,18 @@ lua tests/test_app.lua
 The host permits only one HTTP request at a time, so network calls must go through the queue in `api.lua`. The host also has a drawing-command limit; keep new graphics economical. The upstream packer may include files such as tests and documentation in the package, so inspect its output if package size matters.
 
 InkCrypto is a market display, not a trading or order-entry system.
+
+## Contributing
+
+Issues and pull requests are welcome. To propose a change:
+
+1. Fork the repository on GitHub and clone your fork.
+2. Create a branch for your change and edit the files in `src/` rather than `index.lua`.
+3. Run `python3 bundle.py` and the four Lua tests listed above. Include the regenerated `index.lua` when source changes affect it.
+4. Push your branch to your fork and open a pull request against this repository. Describe the change and how you tested it; include a screenshot for visible UI changes when possible.
+
+You can also fork and modify InkCrypto for your own use without opening a pull request. If you find it useful, a GitHub star is appreciated.
+
+## License
+
+InkCrypto is available under the [MIT License](LICENSE). You may use, modify, and distribute it, including commercially, provided that you retain the copyright and license notice in copies or substantial portions of the software. See the license for the complete terms.

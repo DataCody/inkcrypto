@@ -43,7 +43,7 @@ inkcrypto/
 ├── manifest.json        应用清单（app_id、API 版本、net 权限、入口）
 ├── index.lua            打包产物，由 bundle.py 生成 —— 不要手改
 ├── bundle.py            把 src/*.lua 合并为单文件 index.lua
-├── assets/icon.png      应用图标
+├── assets/inkcrypto-logo-candles.png  品牌设计稿
 ├── src/
 │   ├── main.lua         应用状态、各来源调度（间隔 / 退避 / 强制刷新）、宿主钩子
 │   ├── api.lua          网络层：JSON GET（超时、HTTP 错误）、各数据源接口、退避、新鲜度标记
@@ -163,3 +163,18 @@ python xtpack.py apps/inkcrypto
 - Binance 的自选币种是 USDT 计价的交易所价格，不是综合 USD 指数，USDT 可能略微偏离 USD；XMR 行情表来自 CoinGecko，图表来自 Kraken XMR/USD，价格可能不同。
 - CoinGecko 市场数据与 Binance 行情来源不同，数值可能不一致。
 - 请勿将本应用用作交易或下单系统。
+
+## 参与贡献
+
+欢迎提交 Issue 和 Pull Request。提出代码修改的常见流程：
+
+1. 在 GitHub 上 Fork 本仓库，并将自己的 Fork 克隆到本地。
+2. 创建功能分支，在 `src/` 中修改源码，不要直接编辑 `index.lua`。
+3. 执行 `python3 bundle.py` 和上面列出的四项 Lua 测试；源码改动影响打包产物时，一并提交重新生成的 `index.lua`。
+4. 将分支推送到自己的 Fork，向本仓库发起 Pull Request。请说明改动和测试方式；涉及界面变化时，尽量附上截图。
+
+你也可以 Fork 并按自己的需要修改，无须提交 Pull Request。如果觉得项目有用，欢迎在 GitHub 上点 Star。
+
+## 开源许可证
+
+本项目采用 [MIT 许可证](LICENSE)。你可以使用、修改和分发代码，也可以用于商业用途；分发代码或其重要部分时需保留版权和许可证声明。完整条款以许可证文件为准。
