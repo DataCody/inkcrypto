@@ -410,8 +410,7 @@ local RIGHT_BUTTON_X = 250
 
 local function draw_footer(ui, state, view)
   rule(ui, 724)
-  -- Update line: the Global stamp ("YYYY-MM-DD HH:MM"). An error, when there is one, takes its place.
-  -- text(ui, LEFT, 730, "Prices " .. stamp("market") .. " | Global " .. stamp("global") .. " | F&G " .. stamp("fng"), "small")
+  -- Update line: the global-stats stamp, refreshed on each auto-refresh tick.
   if view.error then
     text(ui, LEFT, 728, view.error, "small")
   else

@@ -947,8 +947,7 @@ local RIGHT_BUTTON_X = 250
 
 local function draw_footer(ui, state, view)
   rule(ui, 724)
-  -- Update line: the Global stamp ("YYYY-MM-DD HH:MM"). An error, when there is one, takes its place.
-  -- text(ui, LEFT, 730, "Prices " .. stamp("market") .. " | Global " .. stamp("global") .. " | F&G " .. stamp("fng"), "small")
+  -- Update line: the global-stats stamp, refreshed on each auto-refresh tick.
   if view.error then
     text(ui, LEFT, 728, view.error, "small")
   else
@@ -1136,13 +1135,14 @@ end
 --   renderer   drawing and footer hit-testing
 --
 -- Data sources ("source" = key of SOURCES below):
---   market  Binance (market-data-only)  BTC/ETH/SOL vs USDT 24h tickers   user-chosen: manual / 1 min / 5 min
---   trend   Binance klines              BTC/ETH/SOL 24 hourly closes (sparklines) every 30 min
+--   market  Binance (market-data-only)  selected assets vs USDT 24h tickers
+--   trend   Binance klines              watchlist 24 hourly closes (sparklines)
 --   chart_* Binance klines              BTC candles + volume for the chart; one source per
---                                       timeframe (1h / 1d / 1y), only the selected one runs, every 30 min
---   xmr     CoinGecko /coins/markets    XMR price + 24 h sparkline        every 30 min
---   global  CoinGecko /global           market cap, volume, BTC dominance every 30 min
---   fng     Alternative.me              Fear & Greed                      every 1 h
+--                                       timeframe (1h / 1d / 1y), only the selected one runs
+--   xmr     CoinGecko /coins/markets    XMR price + 24 h sparkline (when XMR is watched)
+--   global  CoinGecko /global           market cap, volume, BTC dominance
+--   fng     Alternative.me              Fear & Greed
+-- All active sources follow the user's auto-refresh interval; failures use backoff.
 --
 -- Each source is independent: a failure marks only its own block "cached" /
 -- "unavailable" and keeps the last good data. Failed sources retry with backoff.
@@ -1257,9 +1257,8 @@ local function invalidate()
   if C then pcall(function() C:invalidate() end) end
 end
 
--- Regular intervals of the slow sources, in seconds. Prices have none: they refresh
--- on every host tick, whose period is the user's choice.
-local SLOW_INTERVAL_SEC = {trend = 1800, xmr = 1800, global = 1800, fng = 3600}
+-- A chart is fetched again on selection only when this old.
+local CHART_STALE_SEC = 1800
 
 -- What each source does. fetch(done) starts the request; apply(data) stores the
 -- parsed result and returns true, or returns false and a reason.
@@ -1346,7 +1345,6 @@ for _, asset in ipairs(Market.CHOICES) do
     end,
     fail = "Chart unavailable: ",
   }
-  SLOW_INTERVAL_SEC[key] = 1800
  end
 end
 
@@ -1392,15 +1390,14 @@ local function active_sources()
   return sources
 end
 
--- Should the scheduler fetch this source on a host tick?
+-- Should the scheduler fetch this active source on a host tick?
 local function is_due(name, now)
   local s = state.src[name]
   if s.busy then return false end
   if s.last_ok == 0 then return now >= s.next_try end   -- never succeeded: keep trying, with backoff
   if now == 0 then return name == "market" end          -- clock unavailable: only the tick-driven source can run
   if now < s.next_try then return false end
-  if name == "market" then return true end              -- the tick itself is the interval
-  return s.fails > 0 or now - s.last_ok >= SLOW_INTERVAL_SEC[name]
+  return true
 end
 
 -- Host tick: fetch whatever is due.
@@ -1447,7 +1444,7 @@ local function select_timeframe(tf)
   Storage.save_prefs(C, prefs)
   local name = chart_key(prefs.chart_asset, tf)
   local s, now = state.src[name], now_sec()
-  if s.last_ok == 0 or s.fails > 0 or (now > 0 and now - s.last_ok >= SLOW_INTERVAL_SEC[name]) then
+  if s.last_ok == 0 or s.fails > 0 or (now > 0 and now - s.last_ok >= CHART_STALE_SEC) then
     fetch(name)
   end
 end

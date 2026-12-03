@@ -19,23 +19,23 @@ An e-ink cryptocurrency dashboard for the Xteink X4 Pro running XTOS Licorice. I
 - **Fear & Greed:** the latest index value and classification.
 - **BTC range:** the 24-hour high and low, with a marker at the current price.
 - **Selectable chart:** tap its asset name to open the same asset picker used by the watchlist. The selection is saved independently. Tap 1H, 1D, or 1Y to change the interval; chart data is cached separately per asset and interval. The 1H and 1D views show the most recent 48 hourly or daily candles. The 1Y view fetches 365 daily candles and groups them in batches of up to seven; its boundaries follow daily candles rather than an exact rolling calendar year. Volume bars are hollow for rising or unchanged candles and filled for falling candles.
-- **Refresh and cache:** choose manual, one-minute, or five-minute price refreshes using the bottom-left button; tap REFRESH or press OK when no key target is focused to request a refresh. Data and preferences are stored locally so the last available data can be shown at startup.
+- **Refresh and cache:** choose manual, one-minute, or five-minute refresh intervals for all active data using the bottom-left button; tap REFRESH or press OK when no key target is focused to request a refresh. Data and preferences are stored locally so the last available data can be shown at startup.
 - **Side-key navigation:** press Up/Down to focus the dashboard's tappable controls and OK to activate one. In an asset picker, Up/Down moves through assets. Quickly pressing the same direction twice or pressing past the first or last row changes page when available. OK selects the focused asset.
 
-The dotted line in each watchlist trend marks the current price. The header clock is read from the device clock when the screen redraws; it is not a continuously running clock and the app does not report its time zone. The footer's `Refreshed at` timestamp is the last successful **global market data** update, not a guarantee that every source refreshed at that time. An error message replaces the timestamp when a source reports an error.
+The dotted line in each watchlist trend marks the current price. The header clock is read from the device clock when the screen redraws; it is not a continuously running clock and the app does not report its time zone. The footer's `Refreshed at` timestamp is the last successful global-stat update and follows the selected auto-refresh interval. An error message replaces the timestamp when a source reports an error.
 
 ## Data sources
 
 | Data | Source | Normal refresh |
 | --- | --- | --- |
 | Selected Binance assets and BTC 24-hour range | Binance public ticker API, quoted in USDT | Manual / 1 minute (default) / 5 minutes |
-| Binance asset trends and selected asset candles, except XMR | Binance klines | Every 30 minutes |
-| XMR chart candles and volume | Kraken XMR/USD OHLC | Every 30 minutes |
-| XMR price and trend, when selected | CoinGecko markets | Every 30 minutes |
-| Global market cap, volume, and BTC dominance | CoinGecko global | Every 30 minutes |
-| Fear & Greed Index | Alternative.me | Every hour |
+| Binance asset trends and selected asset candles, except XMR | Binance klines | Selected interval |
+| XMR chart candles and volume | Kraken XMR/USD OHLC | Selected interval |
+| XMR price and trend, when selected | CoinGecko markets | Selected interval |
+| Global market cap, volume, and BTC dominance | CoinGecko global | Selected interval |
+| Fear & Greed Index | Alternative.me | Selected interval |
 
-Sources refresh independently on scheduled ticks; in manual mode, automatic ticks are disabled. When a request fails, the app retains available cached data and retries on a subsequent tick with exponential backoff, starting at one minute and capped at 15 minutes. Manual refresh bypasses normal intervals and backoff, subject to a 10-second per-source minimum. Binance USDT prices are used as an approximation of USD. XMR watchlist data comes from CoinGecko while its chart uses Kraken XMR/USD, so prices may differ.
+All active sources refresh on each selected auto-refresh tick; in manual mode, automatic ticks are disabled. Each tick fans out to multiple serialized HTTP requests, including one trend request per watchlist symbol. When a request fails, the app retains available cached data and retries with exponential backoff, starting at one minute and capped at 15 minutes. Manual refresh bypasses normal intervals and backoff, subject to a 10-second per-source minimum. Binance USDT prices are used as an approximation of USD. XMR watchlist data comes from CoinGecko while its chart uses Kraken XMR/USD, so prices may differ.
 
 ## Try it in the simulator
 

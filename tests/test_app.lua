@@ -10,6 +10,7 @@ end
 local files, drawn, hits, fail, tick_ms, last_url, saved_prefs = {}, {}, {}, {}, nil, nil, nil
 local epoch = 100000
 local millis = 0
+local clock_minute = 5
 -- Ordered: the klines URL also contains "binance", so it must be matched first.
 local BODIES = {
   {"klines", '{{1,"1","2","1","100","5"},{2,"1","2","1","110","6"},{3,"1","2","1","105","4"},{4,"1","2","1","105","4"},{5,"1","2","1","105","4"},{6,"1","2","1","105","4"},{7,"1","2","1","105","4"},{8,"1","2","1","105","4"}}'},
@@ -22,7 +23,7 @@ local BODIES = {
 local C = {
   fonts = {},
   clock = {
-    now = function() return {epoch_sec = epoch, hour = 9, minute = 5} end,
+    now = function() return {epoch_sec = epoch, hour = 9, minute = clock_minute} end,
     millis = function() return millis end,
   },
   json = {
@@ -67,14 +68,16 @@ eq(hits.markets, nil, "unselected xmr is not fetched")
 eq(hits.global, 1, "global on load")
 eq(hits.alternative, 1, "fng on load")
 
--- tick: only prices are due
-reset_hits(); epoch = epoch + 60
+-- Every active source follows the selected auto-refresh interval.
+reset_hits(); epoch = epoch + 60; clock_minute = 6
 on_tick(C, 60000)
 eq(hits.binance, 1, "binance on tick")
-eq(hits.global, nil, "global not due")
-eq(hits.klines, nil, "trend not due")
+eq(hits.global, 1, "global on tick")
+eq(hits.alternative, 1, "fng on tick")
+eq(hits.klines, 5, "trend and chart on tick")
+eq(hits.markets, nil, "unselected xmr remains inactive")
 on_draw(C, g)
-assert(screen():find("Refreshed at 09:05", 1, true), "freshness line")
+assert(screen():find("Refreshed at 09:06", 1, true), "global freshness follows the auto tick")
 assert(not screen():find("CoinGecko", 1, true), "global source label hidden after loading")
 assert(not screen():find("cached", 1, true), "nothing flagged when all fresh")
 assert(not screen():find("updated", 1, true), "no status chatter")
