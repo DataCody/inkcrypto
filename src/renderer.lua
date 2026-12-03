@@ -5,12 +5,11 @@
 --
 --   y=6    header: logo, pair, clock of the last redraw
 --   y=62   global strip: market cap | 24 h volume | BTC dominance (CoinGecko), with dividers,
---          and below them one rotating headline (tap it to open NEWS)
+--          and below them one rolling headline (tap it to open the news reader)
 --   y=140  MARKET WATCH: column heads, then symbol, price, 24 h change, 24 h trend line
 --          (dashed = current price)
 --   y=346  FEAR & GREED gauge (left) and BTC 24H RANGE (right)
---   y=510  BTC PRICE CHART: candles with volume bars along the bottom, tabs 1H / 1D / 1Y / NEWS;
---          NEWS swaps the chart for the three latest headlines
+--   y=510  BTC PRICE CHART: candles with volume bars along the bottom, tabs 1H / 1D / 1Y
 --   y=724  footer: Global update date + time (an error replaces it), two framed buttons
 --
 -- Every block names its data source. A block whose source is stale or failing gets
@@ -25,9 +24,10 @@
 --                 (Binance), xmr, global (CoinGecko), fng (Alternative.me)
 --   refresh_label text of the interval button
 --   chart_tf      selected chart timeframe, one of market.TIMEFRAMES
---   ticker_item   headline and ticker_page its page shown on the line under the market strip
---   show_news     true when the headlines replace the chart (flags.news is their freshness)
---   news_offset   local time zone offset in seconds, for the headline times
+--   ticker        what the line under the market strip shows: {title, page, n, count}
+--                 (headline, its page, position and size of the rolling cycle), or nil
+--   reader        the news reader page when open: {items, scroll, layout}; items are today's
+--                 headlines, layout is reader_layout() of them
 --   error         message for the bottom line, or nil
 --   clock         "HH:MM" or nil
 
@@ -47,26 +47,24 @@ local LEFT, RIGHT = 18, 462
 -- on the chart title row.
 local BUTTON_MIN_Y = 745
 local REFRESH_MIN_X = 240
-local TAB_Y, TAB_H, TAB_W, TAB_GAP, NEWS_TAB_W = 514, 28, 44, 4, 66
+local TAB_Y, TAB_H, TAB_W, TAB_GAP = 514, 28, 44, 4
 
--- Tabs right-aligned on the title row: one per chart timeframe, then NEWS.
+-- Tabs right-aligned on the title row, one per chart timeframe.
 local TABS = {}
 do
   local x = RIGHT
-  for i = #Market.TIMEFRAMES + 1, 1, -1 do
-    local news = i > #Market.TIMEFRAMES
-    local w = news and NEWS_TAB_W or TAB_W
-    x = x - w
-    TABS[i] = {id = news and "news" or "tf:" .. Market.TIMEFRAMES[i], label = news and "NEWS" or string.upper(Market.TIMEFRAMES[i]), x = x, w = w}
+  for i = #Market.TIMEFRAMES, 1, -1 do
+    x = x - TAB_W
+    TABS[i] = {id = "tf:" .. Market.TIMEFRAMES[i], label = string.upper(Market.TIMEFRAMES[i]), x = x, w = TAB_W}
     x = x - TAB_GAP
   end
 end
 
--- What a pointer release at (x, y) hits: "refresh", "interval", "news", "tf:<timeframe>"
--- or nil. `news_shown`: the chart is replaced by headlines, so its asset name is not a target.
-function M.hit_test(x, y, news_shown)
-  if y >= 112 and y < 140 then return "news" end   -- the headline ticker under the market strip
-  if not news_shown and x >= 0 and x < 110 and y >= 510 and y <= 546 then return "chart_asset" end
+-- What a pointer release at (x, y) hits: "ticker", "refresh", "interval", "chart_asset",
+-- "asset:<row>", "tf:<timeframe>" or nil.
+function M.hit_test(x, y)
+  if y >= 112 and y < 140 then return "ticker" end   -- the headline line under the market strip
+  if x >= 0 and x < 110 and y >= 510 and y <= 546 then return "chart_asset" end
   if x >= 0 and x < 82 and y >= 198 and y < 342 then
     return "asset:" .. (math.floor((y - 198) / 36) + 1)
   end
@@ -223,19 +221,19 @@ local function draw_header(ui, view)
 end
 
 -- `s` cut to fit `width` px with a trailing "..." only when it does not fit.
-local function shorten(ui, s, width)
-  if text_width(ui, s, "small") <= width then return s end
+local function shorten(ui, s, width, size)
+  if text_width(ui, s, size) <= width then return s end
   s = s:gsub("%.%.%.$", "")
-  while #s > 1 and text_width(ui, s .. "...", "small") > width do s = s:sub(1, -2) end
+  while #s > 1 and text_width(ui, s .. "...", size) > width do s = s:sub(1, -2) end
   return s .. "..."
 end
 
--- Headlines: `max_lines` lines of `s` wrapped to `width` px, the last one ending in "..." when cut.
-local function wrap_lines(ui, s, width, max_lines)
+-- `max_lines` lines of `s` wrapped to `width` px, the last one ending in "..." when cut.
+local function wrap_lines(ui, s, width, max_lines, size)
   local lines, line = {}, ""
   for word in s:gmatch("%S+") do
     local trial = line == "" and word or (line .. " " .. word)
-    if line ~= "" and text_width(ui, trial, "small") > width then
+    if line ~= "" and text_width(ui, trial, size) > width then
       lines[#lines + 1], line = line, word
     else
       line = trial
@@ -244,7 +242,7 @@ local function wrap_lines(ui, s, width, max_lines)
   lines[#lines + 1] = line
   if #lines > max_lines then
     lines = {table.unpack(lines, 1, max_lines)}
-    lines[max_lines] = shorten(ui, lines[max_lines] .. "...", width)
+    lines[max_lines] = shorten(ui, lines[max_lines] .. "...", width, size)
   end
   return lines
 end
@@ -257,13 +255,13 @@ local TICKER_MAX_PAGES = 4
 function M.ticker_pages(fonts, title)
   local ui = {fonts = fonts}
   local room = RIGHT - LEFT - TICKER_INDENT - text_width(ui, "9/9", "small") - 10
-  local pages = wrap_lines(ui, title, room, TICKER_MAX_PAGES)
+  local pages = wrap_lines(ui, title, room, TICKER_MAX_PAGES, "small")
   -- Even out the pages so the last one is not a stray word: narrow the line while the count holds.
   local count = #pages
   if count > 1 and count < TICKER_MAX_PAGES then
     local width = room
     while width > room / 2 do
-      local try = wrap_lines(ui, title, width - 8, TICKER_MAX_PAGES)
+      local try = wrap_lines(ui, title, width - 8, TICKER_MAX_PAGES, "small")
       if #try ~= count then break end
       pages, width = try, width - 8
     end
@@ -295,15 +293,15 @@ local function draw_global(ui, state, view)
   end
   ui.g:line(164, 70, 164, 112)
   ui.g:line(322, 70, 322, 112)
-  -- One page of the current headline, "n/total" at its right end. A source problem takes its place.
+  -- One page of the current headline, "n/count" at its right end. A source problem takes its place.
+  local ticker = view.ticker
   if flags.global then
     text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small")
-  elseif #state.news > 0 then
-    local n = math.max(1, math.min(view.ticker_item, #state.news))
-    local pages = M.ticker_pages(ui.fonts, state.news[n].title)
+  elseif ticker then
+    local pages = M.ticker_pages(ui.fonts, ticker.title)
     speaker_mark(ui, LEFT, 118)
-    text(ui, LEFT + TICKER_INDENT, 116, pages[math.max(1, math.min(view.ticker_page, #pages))], "small")
-    text_right(ui, RIGHT, 116, n .. "/" .. #state.news, "small")
+    text(ui, LEFT + TICKER_INDENT, 116, pages[math.max(1, math.min(ticker.page, #pages))], "small")
+    text_right(ui, RIGHT, 116, ticker.n .. "/" .. ticker.count, "small")
   end
   rule(ui, 140)
 end
@@ -455,7 +453,7 @@ local function draw_candles(ui, candles)
   end
 end
 
--- `active` is the id of the selected tab ("tf:1h", ..., "news").
+-- `active` is the id of the selected tab ("tf:1h", ...).
 local function draw_tabs(ui, active)
   for _, tab in ipairs(TABS) do
     ui.g:rect(tab.x, TAB_Y, tab.w, TAB_H)
@@ -465,56 +463,14 @@ local function draw_tabs(ui, active)
   end
 end
 
-local NEWS_TOP, NEWS_ITEM_H, NEWS_LINE_H, NEWS_LINES = 549, 56, 18, 3
-
-local function draw_news(ui, state, view)
-  local items = state.news
-  if #items == 0 then
-    text_center(ui, (LEFT + RIGHT) / 2, 620, view.flags.news == "loading" and "Loading headlines..." or "No headlines", "small")
-    return
-  end
-  for i, item in ipairs(items) do
-    local y = NEWS_TOP + (i - 1) * NEWS_ITEM_H
-    if i > 1 then rule(ui, y - 1) end
-    local lines = wrap_lines(ui, item.title, RIGHT - LEFT, NEWS_LINES)
-    -- The time sits at the right end of the last line; when that line has no room
-    -- for it, it takes a line of its own, or cuts the title short if none is left.
-    local stamp = item.epoch and News.format_time(item.epoch, view.news_offset)
-    local last = #lines
-    if stamp then
-      local room = RIGHT - LEFT - text_width(ui, stamp, "small") - 10
-      if text_width(ui, lines[last], "small") > room then
-        if last < NEWS_LINES then
-          last = last + 1
-          lines[last] = ""
-        else
-          lines[last] = shorten(ui, lines[last], room)
-        end
-      end
-    end
-    for n, line in ipairs(lines) do
-      if line ~= "" then text(ui, LEFT, y + (n - 1) * NEWS_LINE_H, line, "small") end
-    end
-    if stamp then text_right(ui, RIGHT, y + (last - 1) * NEWS_LINE_H, stamp, "small") end
-  end
-end
-
 local function draw_chart(ui, state, view)
   rule(ui, 510)
-  local title = view.show_news and "HEADLINES" or view.chart_asset.name
-  text(ui, LEFT, TAB_Y, title, "medium")
-  local title_width = text_width(ui, title, "medium")
-  if not view.show_news then select_mark(ui, LEFT + title_width + 4, TAB_Y + 8) end
+  text(ui, LEFT, TAB_Y, view.chart_asset.name, "medium")
+  local title_width = text_width(ui, view.chart_asset.name, "medium")
+  select_mark(ui, LEFT + title_width + 4, TAB_Y + 8)
   -- Only a problem is worth a word here.
-  local flag = view.show_news and view.flags.news or view.flags.chart
-  if flag and not (view.show_news and flag == "loading") then
-    text(ui, math.max(80, LEFT + title_width + 16), TAB_Y + 4, "(" .. flag .. ")", "small")
-  end
-  draw_tabs(ui, view.show_news and "news" or ("tf:" .. view.chart_tf))
-  if view.show_news then
-    draw_news(ui, state, view)
-    return
-  end
+  if view.flags.chart then text(ui, math.max(80, LEFT + title_width + 16), TAB_Y + 4, "(" .. view.flags.chart .. ")", "small") end
+  draw_tabs(ui, "tf:" .. view.chart_tf)
   ui.g:rect(PLOT_X0, PLOT_TOP, RIGHT - PLOT_X0, PLOT_BOTTOM - PLOT_TOP)
   local candles = state.chart[view.chart_key]
   if candles and #candles >= 2 then
@@ -572,7 +528,9 @@ local function draw_focus(ui, view)
       return
     end
   end
-  if row then
+  if hit == "ticker" then
+    focus_frame(ui, LEFT - 2, 113, RIGHT - LEFT + 4, 26)
+  elseif row then
     focus_frame(ui, LEFT, WATCH_TOP + (tonumber(row) - 1) * WATCH_ROW, 64, 30)
   elseif hit == "chart_asset" then
     focus_frame(ui, LEFT - 2, TAB_Y - 2, 114, TAB_H + 4)
@@ -583,10 +541,109 @@ local function draw_focus(ui, view)
   end
 end
 
+-- News reader --------------------------------------------------------------------
+-- Full-screen page with every headline of today, scrolled by main.lua: the body lies
+-- between READER_TOP and READER_BOTTOM, a scroll bar runs along its right edge and
+-- three buttons (UP, BACK, DOWN) sit below.
+
+local READER_TOP, READER_BOTTOM = 58, 682
+local READER_VIEW_H = READER_BOTTOM - READER_TOP
+local READER_BODY_RIGHT = 440
+local BAR_X, BAR_W = 452, 14
+local READER_BUTTON_Y, READER_BUTTON_H = 690, 42
+local LINE_H = {small = 18, medium = 24}
+M.READER_VIEW_H = READER_VIEW_H
+
+-- Every headline stacked top to bottom, in pixels from the top of the page:
+-- {height, tops = {y of each headline}, lines = {{y, text, size}}, rules = {y}}.
+-- A headline is: "MM-DD HH:MM  author - section", its title, its summary.
+function M.reader_layout(fonts, items, utc_offset)
+  local ui = {fonts = fonts}
+  local width = READER_BODY_RIGHT - LEFT
+  local lines, tops, rules, y = {}, {}, {}, 0
+  local function add(line, size)
+    lines[#lines + 1] = {y = y, text = line, size = size}
+    y = y + LINE_H[size]
+  end
+  for i, item in ipairs(items) do
+    tops[i] = y
+    local meta = {}
+    if item.epoch then meta[#meta + 1] = News.format_time(item.epoch, utc_offset) end
+    local who = item.author or ""
+    if item.section and item.section ~= "" then who = who ~= "" and (who .. " - " .. item.section) or item.section end
+    if who ~= "" then meta[#meta + 1] = who end
+    if #meta > 0 then add(table.concat(meta, "  "), "small") end
+    for _, line in ipairs(wrap_lines(ui, item.title, width, 1000, "medium")) do add(line, "medium") end
+    if item.summary and item.summary ~= "" then
+      y = y + 4
+      for _, line in ipairs(wrap_lines(ui, item.summary, width, 1000, "small")) do add(line, "small") end
+    end
+    y = y + 8
+    rules[#rules + 1] = y
+    y = y + 12
+  end
+  return {height = y, tops = tops, lines = lines, rules = rules}
+end
+
+-- Top and bottom y of the scroll bar's thumb for a page `height` px tall scrolled by `scroll`.
+function M.reader_thumb(height, scroll)
+  if height <= READER_VIEW_H then return READER_TOP, READER_BOTTOM end
+  local size = math.max(28, math.floor(READER_VIEW_H * READER_VIEW_H / height))
+  local top = READER_TOP + math.floor((READER_VIEW_H - size) * math.min(scroll, height - READER_VIEW_H) / (height - READER_VIEW_H))
+  return top, top + size
+end
+
+-- What a tap at (x, y) hits in the reader: "up", "back", "down" (buttons), "page_up" or
+-- "page_down" (the scroll bar above or below its thumb), or nil.
+function M.reader_hit(x, y, height, scroll)
+  if y >= READER_BUTTON_Y and y < READER_BUTTON_Y + READER_BUTTON_H then
+    if x >= LEFT and x <= 153 then return "up" end
+    if x >= 173 and x <= 308 then return "back" end
+    if x >= 328 and x <= RIGHT then return "down" end
+    return nil
+  end
+  if x >= BAR_X - 6 and y >= READER_TOP and y < READER_BOTTOM then
+    local top, bottom = M.reader_thumb(height, scroll)
+    if y < top then return "page_up" end
+    if y >= bottom then return "page_down" end
+  end
+  return nil
+end
+
+local function draw_reader(ui, view)
+  local reader = view.reader
+  text(ui, LEFT, 16, "TODAY'S NEWS", "medium")
+  text_right(ui, RIGHT, 22, #reader.items .. " items", "small")
+  rule(ui, 50)
+  if #reader.items == 0 then
+    text_center(ui, 240, 340, "No news yet", "medium")
+  end
+  local layout = reader.layout
+  for _, line in ipairs(layout.lines) do
+    local y = line.y - reader.scroll
+    if y >= 0 and y + LINE_H[line.size] <= READER_VIEW_H then text(ui, LEFT, READER_TOP + y, line.text, line.size) end
+  end
+  for _, ry in ipairs(layout.rules) do
+    local y = ry - reader.scroll
+    if y >= 0 and y < READER_VIEW_H then ui.g:line(LEFT, READER_TOP + y, READER_BODY_RIGHT, READER_TOP + y) end
+  end
+  ui.g:rect(BAR_X, READER_TOP, BAR_W, READER_VIEW_H)
+  local top, bottom = M.reader_thumb(layout.height, reader.scroll)
+  ui.g:rect(BAR_X + 2, top + 2, BAR_W - 4, bottom - top - 4, {fill = true})
+  for _, button in ipairs({{LEFT, 135, "UP"}, {173, 135, "BACK"}, {328, 134, "DOWN"}}) do
+    ui.g:rect(button[1], READER_BUTTON_Y, button[2], READER_BUTTON_H)
+    text_center(ui, button[1] + button[2] / 2, READER_BUTTON_Y + 10, button[3], "medium")
+  end
+end
+
 -- Draw the whole dashboard. May raise; the caller is expected to pcall it.
 function M.draw(g, fonts, state, view)
   local ui = {g = g, fonts = fonts}
   g:clear(0)
+  if view.reader then
+    draw_reader(ui, view)
+    return
+  end
   if view.selecting then
     local title = view.selecting == "chart" and "SELECT CHART ASSET" or ("SELECT ASSET FOR ROW " .. view.selecting)
     text(ui, LEFT, 20, title, "medium")

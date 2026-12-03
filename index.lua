@@ -544,12 +544,22 @@ end
 
 __mods['news'] = function()
 -- news.lua
--- Headlines from an RSS feed (CoinDesk): parsing, ASCII clean-up and time formatting.
--- Pure functions, no host access.
+-- Headlines from an RSS feed (CoinDesk): parsing, quality filter, "today" selection,
+-- the ticker's rolling plan, and time formatting. Pure functions, no host access.
 
 local M = {}
 
-M.COUNT = 3
+-- The feed holds about 25 items; read them all, "today" is picked from them.
+M.COUNT = 25
+M.MIN_TITLE = 20
+
+-- Categories that mark live blogs (the same story, updated over and over) and paid or
+-- non-news content. Compared in lower case.
+local BLOCKED_CATEGORIES = {}
+for _, name in ipairs({
+  "live news", "live_news", "sponsored", "sponsored content", "paid post", "press release", "press releases",
+  "advertorial", "opinion", "podcast", "podcasts", "video", "videos",
+}) do BLOCKED_CATEGORIES[name] = true end
 
 local MONTHS = {Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6, Jul = 7, Aug = 8, Sep = 9, Oct = 10, Nov = 11, Dec = 12}
 
@@ -609,11 +619,13 @@ function M.format_time(epoch, offset_sec)
 end
 
 -- Decode entities and reduce everything outside ASCII to a printable equivalent.
-function M.clean(s)
+-- `html`: the text may carry markup, which is removed (summaries; titles are plain text).
+function M.clean(s, html)
   s = s:gsub("^%s*<!%[CDATA%[(.-)%]%]>%s*$", "%1")
   s = s:gsub("&#[xX](%x+);", function(h) local c = tonumber(h, 16); return PUNCT_CODES[c] or (c < 128 and string.char(c) or "?") end)
   s = s:gsub("&#(%d+);", function(n) local c = tonumber(n); return PUNCT_CODES[c] or (c < 128 and string.char(c) or "?") end)
   s = s:gsub("&(%a+);", function(name) return NAMED[name] end)
+  if html then s = s:gsub("<[^>]*>", " ") end
   s = s:gsub("\226\128([\147\148\152\153\156\157\166])", function(b)
     return PUNCT_CODES[({["\147"] = 8211, ["\148"] = 8212, ["\152"] = 8216, ["\153"] = 8217, ["\156"] = 8220, ["\157"] = 8221, ["\166"] = 8230})[b]]
   end)
@@ -623,23 +635,97 @@ function M.clean(s)
   return (s:gsub("^ ", ""):gsub(" $", ""))
 end
 
--- First `count` items of an RSS document as {{title = "...", epoch = n or nil}, ...};
--- nil when none could be read. The channel's own <title> is outside any <item>.
+-- Letters and digits of `title`, lower case, first 40: two items sharing it are the same story.
+local function dedupe_key(title)
+  return (title:lower():gsub("[^%w]", ""):sub(1, 40))
+end
+
+-- Items of an RSS document as {{title, epoch (or nil), summary, author, section}, ...}, in
+-- feed order (newest first), after the quality filter, at most `count`; nil when none are left.
+-- The channel's own <title> is outside any <item>.
 function M.parse_rss(body, count)
   if type(body) ~= "string" then return nil end
-  local items = {}
+  local items, seen = {}, {}
   for item in body:gmatch("<item[%s>](.-)</item>") do
     local title = item:match("<title>(.-)</title>")
-    if title then
-      title = M.clean(title)
-      if title ~= "" then
-        items[#items + 1] = {title = title, epoch = M.parse_date(item:match("<pubDate>(.-)</pubDate>"))}
-      end
+    title = title and M.clean(title) or ""
+    local blocked, section = false, nil
+    for raw in item:gmatch("<category>(.-)</category>") do
+      local category = M.clean(raw)
+      section = section or category
+      if BLOCKED_CATEGORIES[category:lower()] then blocked = true end
+    end
+    local key = dedupe_key(title)
+    if not blocked and #title >= M.MIN_TITLE and not seen[key] then
+      seen[key] = true
+      items[#items + 1] = {
+        title = title,
+        epoch = M.parse_date(item:match("<pubDate>(.-)</pubDate>")),
+        summary = M.clean(item:match("<description>(.-)</description>") or "", true),
+        author = M.clean(item:match("<dc:creator>(.-)</dc:creator>") or ""),
+        section = section or "",
+      }
     end
     if #items >= (count or M.COUNT) then break end
   end
   if #items == 0 then return nil end
   return items
+end
+
+-- The items dated today in the local time zone (`offset_sec` from UTC), newest first. When
+-- there are none, e.g. just after midnight, the newest three, so the ticker is never empty.
+function M.today(items, now_epoch, offset_sec)
+  offset_sec = tonumber(offset_sec) or 0
+  local day = math.floor((now_epoch + offset_sec) / 86400)
+  local list = {}
+  for i, item in ipairs(items) do
+    if item.epoch and math.floor((item.epoch + offset_sec) / 86400) == day then list[#list + 1] = {item = item, i = i} end
+  end
+  table.sort(list, function(a, b)
+    if a.item.epoch ~= b.item.epoch then return a.item.epoch > b.item.epoch end
+    return a.i < b.i
+  end)
+  local out = {}
+  for _, entry in ipairs(list) do out[#out + 1] = entry.item end
+  if #out == 0 then
+    for i = 1, math.min(3, #items) do out[i] = items[i] end
+  end
+  return out
+end
+
+-- How many headlines belong to today.
+function M.count_today(items, now_epoch, offset_sec)
+  return #M.today(items, now_epoch, offset_sec)
+end
+
+-- Rolling plan for the ticker line. `page_counts[i]` is how many one-line pages headline i
+-- (newest first) needs. A page shows for `page_sec`. The cycle takes the newest headlines whose
+-- single pass (pages x page_sec) adds up to at most `cycle_sec` (at least one), gives each the
+-- same slot of cycle_sec / K, and fills it: a one-page headline stays put, a longer one repeats
+-- its pages in whole passes (at least one) until the slot is used up.
+-- Returns {k = K, steps = {{item, page, sec}, ...}}; the steps repeat from the start.
+function M.plan_cycle(page_counts, page_sec, cycle_sec)
+  local k, total = 0, 0
+  for i, pages in ipairs(page_counts) do
+    local pass = math.max(1, pages) * page_sec
+    if k > 0 and total + pass > cycle_sec then break end
+    k, total = i, total + pass
+  end
+  local steps = {}
+  if k == 0 then return {k = 0, steps = steps} end
+  local slot = cycle_sec / k
+  for i = 1, k do
+    local pages = math.max(1, page_counts[i])
+    if pages == 1 then
+      steps[#steps + 1] = {item = i, page = 1, sec = slot}
+    else
+      local passes = math.max(1, math.floor(slot / (pages * page_sec) + 0.5))
+      for _ = 1, passes do
+        for page = 1, pages do steps[#steps + 1] = {item = i, page = page, sec = page_sec} end
+      end
+    end
+  end
+  return {k = k, steps = steps}
 end
 
 return M
@@ -653,12 +739,11 @@ __mods['renderer'] = function()
 --
 --   y=6    header: logo, pair, clock of the last redraw
 --   y=62   global strip: market cap | 24 h volume | BTC dominance (CoinGecko), with dividers,
---          and below them one rotating headline (tap it to open NEWS)
+--          and below them one rolling headline (tap it to open the news reader)
 --   y=140  MARKET WATCH: column heads, then symbol, price, 24 h change, 24 h trend line
 --          (dashed = current price)
 --   y=346  FEAR & GREED gauge (left) and BTC 24H RANGE (right)
---   y=510  BTC PRICE CHART: candles with volume bars along the bottom, tabs 1H / 1D / 1Y / NEWS;
---          NEWS swaps the chart for the three latest headlines
+--   y=510  BTC PRICE CHART: candles with volume bars along the bottom, tabs 1H / 1D / 1Y
 --   y=724  footer: Global update date + time (an error replaces it), two framed buttons
 --
 -- Every block names its data source. A block whose source is stale or failing gets
@@ -673,9 +758,10 @@ __mods['renderer'] = function()
 --                 (Binance), xmr, global (CoinGecko), fng (Alternative.me)
 --   refresh_label text of the interval button
 --   chart_tf      selected chart timeframe, one of market.TIMEFRAMES
---   ticker_item   headline and ticker_page its page shown on the line under the market strip
---   show_news     true when the headlines replace the chart (flags.news is their freshness)
---   news_offset   local time zone offset in seconds, for the headline times
+--   ticker        what the line under the market strip shows: {title, page, n, count}
+--                 (headline, its page, position and size of the rolling cycle), or nil
+--   reader        the news reader page when open: {items, scroll, layout}; items are today's
+--                 headlines, layout is reader_layout() of them
 --   error         message for the bottom line, or nil
 --   clock         "HH:MM" or nil
 
@@ -695,26 +781,24 @@ local LEFT, RIGHT = 18, 462
 -- on the chart title row.
 local BUTTON_MIN_Y = 745
 local REFRESH_MIN_X = 240
-local TAB_Y, TAB_H, TAB_W, TAB_GAP, NEWS_TAB_W = 514, 28, 44, 4, 66
+local TAB_Y, TAB_H, TAB_W, TAB_GAP = 514, 28, 44, 4
 
--- Tabs right-aligned on the title row: one per chart timeframe, then NEWS.
+-- Tabs right-aligned on the title row, one per chart timeframe.
 local TABS = {}
 do
   local x = RIGHT
-  for i = #Market.TIMEFRAMES + 1, 1, -1 do
-    local news = i > #Market.TIMEFRAMES
-    local w = news and NEWS_TAB_W or TAB_W
-    x = x - w
-    TABS[i] = {id = news and "news" or "tf:" .. Market.TIMEFRAMES[i], label = news and "NEWS" or string.upper(Market.TIMEFRAMES[i]), x = x, w = w}
+  for i = #Market.TIMEFRAMES, 1, -1 do
+    x = x - TAB_W
+    TABS[i] = {id = "tf:" .. Market.TIMEFRAMES[i], label = string.upper(Market.TIMEFRAMES[i]), x = x, w = TAB_W}
     x = x - TAB_GAP
   end
 end
 
--- What a pointer release at (x, y) hits: "refresh", "interval", "news", "tf:<timeframe>"
--- or nil. `news_shown`: the chart is replaced by headlines, so its asset name is not a target.
-function M.hit_test(x, y, news_shown)
-  if y >= 112 and y < 140 then return "news" end   -- the headline ticker under the market strip
-  if not news_shown and x >= 0 and x < 110 and y >= 510 and y <= 546 then return "chart_asset" end
+-- What a pointer release at (x, y) hits: "ticker", "refresh", "interval", "chart_asset",
+-- "asset:<row>", "tf:<timeframe>" or nil.
+function M.hit_test(x, y)
+  if y >= 112 and y < 140 then return "ticker" end   -- the headline line under the market strip
+  if x >= 0 and x < 110 and y >= 510 and y <= 546 then return "chart_asset" end
   if x >= 0 and x < 82 and y >= 198 and y < 342 then
     return "asset:" .. (math.floor((y - 198) / 36) + 1)
   end
@@ -871,19 +955,19 @@ local function draw_header(ui, view)
 end
 
 -- `s` cut to fit `width` px with a trailing "..." only when it does not fit.
-local function shorten(ui, s, width)
-  if text_width(ui, s, "small") <= width then return s end
+local function shorten(ui, s, width, size)
+  if text_width(ui, s, size) <= width then return s end
   s = s:gsub("%.%.%.$", "")
-  while #s > 1 and text_width(ui, s .. "...", "small") > width do s = s:sub(1, -2) end
+  while #s > 1 and text_width(ui, s .. "...", size) > width do s = s:sub(1, -2) end
   return s .. "..."
 end
 
--- Headlines: `max_lines` lines of `s` wrapped to `width` px, the last one ending in "..." when cut.
-local function wrap_lines(ui, s, width, max_lines)
+-- `max_lines` lines of `s` wrapped to `width` px, the last one ending in "..." when cut.
+local function wrap_lines(ui, s, width, max_lines, size)
   local lines, line = {}, ""
   for word in s:gmatch("%S+") do
     local trial = line == "" and word or (line .. " " .. word)
-    if line ~= "" and text_width(ui, trial, "small") > width then
+    if line ~= "" and text_width(ui, trial, size) > width then
       lines[#lines + 1], line = line, word
     else
       line = trial
@@ -892,7 +976,7 @@ local function wrap_lines(ui, s, width, max_lines)
   lines[#lines + 1] = line
   if #lines > max_lines then
     lines = {table.unpack(lines, 1, max_lines)}
-    lines[max_lines] = shorten(ui, lines[max_lines] .. "...", width)
+    lines[max_lines] = shorten(ui, lines[max_lines] .. "...", width, size)
   end
   return lines
 end
@@ -905,13 +989,13 @@ local TICKER_MAX_PAGES = 4
 function M.ticker_pages(fonts, title)
   local ui = {fonts = fonts}
   local room = RIGHT - LEFT - TICKER_INDENT - text_width(ui, "9/9", "small") - 10
-  local pages = wrap_lines(ui, title, room, TICKER_MAX_PAGES)
+  local pages = wrap_lines(ui, title, room, TICKER_MAX_PAGES, "small")
   -- Even out the pages so the last one is not a stray word: narrow the line while the count holds.
   local count = #pages
   if count > 1 and count < TICKER_MAX_PAGES then
     local width = room
     while width > room / 2 do
-      local try = wrap_lines(ui, title, width - 8, TICKER_MAX_PAGES)
+      local try = wrap_lines(ui, title, width - 8, TICKER_MAX_PAGES, "small")
       if #try ~= count then break end
       pages, width = try, width - 8
     end
@@ -943,15 +1027,15 @@ local function draw_global(ui, state, view)
   end
   ui.g:line(164, 70, 164, 112)
   ui.g:line(322, 70, 322, 112)
-  -- One page of the current headline, "n/total" at its right end. A source problem takes its place.
+  -- One page of the current headline, "n/count" at its right end. A source problem takes its place.
+  local ticker = view.ticker
   if flags.global then
     text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small")
-  elseif #state.news > 0 then
-    local n = math.max(1, math.min(view.ticker_item, #state.news))
-    local pages = M.ticker_pages(ui.fonts, state.news[n].title)
+  elseif ticker then
+    local pages = M.ticker_pages(ui.fonts, ticker.title)
     speaker_mark(ui, LEFT, 118)
-    text(ui, LEFT + TICKER_INDENT, 116, pages[math.max(1, math.min(view.ticker_page, #pages))], "small")
-    text_right(ui, RIGHT, 116, n .. "/" .. #state.news, "small")
+    text(ui, LEFT + TICKER_INDENT, 116, pages[math.max(1, math.min(ticker.page, #pages))], "small")
+    text_right(ui, RIGHT, 116, ticker.n .. "/" .. ticker.count, "small")
   end
   rule(ui, 140)
 end
@@ -1103,7 +1187,7 @@ local function draw_candles(ui, candles)
   end
 end
 
--- `active` is the id of the selected tab ("tf:1h", ..., "news").
+-- `active` is the id of the selected tab ("tf:1h", ...).
 local function draw_tabs(ui, active)
   for _, tab in ipairs(TABS) do
     ui.g:rect(tab.x, TAB_Y, tab.w, TAB_H)
@@ -1113,56 +1197,14 @@ local function draw_tabs(ui, active)
   end
 end
 
-local NEWS_TOP, NEWS_ITEM_H, NEWS_LINE_H, NEWS_LINES = 549, 56, 18, 3
-
-local function draw_news(ui, state, view)
-  local items = state.news
-  if #items == 0 then
-    text_center(ui, (LEFT + RIGHT) / 2, 620, view.flags.news == "loading" and "Loading headlines..." or "No headlines", "small")
-    return
-  end
-  for i, item in ipairs(items) do
-    local y = NEWS_TOP + (i - 1) * NEWS_ITEM_H
-    if i > 1 then rule(ui, y - 1) end
-    local lines = wrap_lines(ui, item.title, RIGHT - LEFT, NEWS_LINES)
-    -- The time sits at the right end of the last line; when that line has no room
-    -- for it, it takes a line of its own, or cuts the title short if none is left.
-    local stamp = item.epoch and News.format_time(item.epoch, view.news_offset)
-    local last = #lines
-    if stamp then
-      local room = RIGHT - LEFT - text_width(ui, stamp, "small") - 10
-      if text_width(ui, lines[last], "small") > room then
-        if last < NEWS_LINES then
-          last = last + 1
-          lines[last] = ""
-        else
-          lines[last] = shorten(ui, lines[last], room)
-        end
-      end
-    end
-    for n, line in ipairs(lines) do
-      if line ~= "" then text(ui, LEFT, y + (n - 1) * NEWS_LINE_H, line, "small") end
-    end
-    if stamp then text_right(ui, RIGHT, y + (last - 1) * NEWS_LINE_H, stamp, "small") end
-  end
-end
-
 local function draw_chart(ui, state, view)
   rule(ui, 510)
-  local title = view.show_news and "HEADLINES" or view.chart_asset.name
-  text(ui, LEFT, TAB_Y, title, "medium")
-  local title_width = text_width(ui, title, "medium")
-  if not view.show_news then select_mark(ui, LEFT + title_width + 4, TAB_Y + 8) end
+  text(ui, LEFT, TAB_Y, view.chart_asset.name, "medium")
+  local title_width = text_width(ui, view.chart_asset.name, "medium")
+  select_mark(ui, LEFT + title_width + 4, TAB_Y + 8)
   -- Only a problem is worth a word here.
-  local flag = view.show_news and view.flags.news or view.flags.chart
-  if flag and not (view.show_news and flag == "loading") then
-    text(ui, math.max(80, LEFT + title_width + 16), TAB_Y + 4, "(" .. flag .. ")", "small")
-  end
-  draw_tabs(ui, view.show_news and "news" or ("tf:" .. view.chart_tf))
-  if view.show_news then
-    draw_news(ui, state, view)
-    return
-  end
+  if view.flags.chart then text(ui, math.max(80, LEFT + title_width + 16), TAB_Y + 4, "(" .. view.flags.chart .. ")", "small") end
+  draw_tabs(ui, "tf:" .. view.chart_tf)
   ui.g:rect(PLOT_X0, PLOT_TOP, RIGHT - PLOT_X0, PLOT_BOTTOM - PLOT_TOP)
   local candles = state.chart[view.chart_key]
   if candles and #candles >= 2 then
@@ -1220,7 +1262,9 @@ local function draw_focus(ui, view)
       return
     end
   end
-  if row then
+  if hit == "ticker" then
+    focus_frame(ui, LEFT - 2, 113, RIGHT - LEFT + 4, 26)
+  elseif row then
     focus_frame(ui, LEFT, WATCH_TOP + (tonumber(row) - 1) * WATCH_ROW, 64, 30)
   elseif hit == "chart_asset" then
     focus_frame(ui, LEFT - 2, TAB_Y - 2, 114, TAB_H + 4)
@@ -1231,10 +1275,109 @@ local function draw_focus(ui, view)
   end
 end
 
+-- News reader --------------------------------------------------------------------
+-- Full-screen page with every headline of today, scrolled by main.lua: the body lies
+-- between READER_TOP and READER_BOTTOM, a scroll bar runs along its right edge and
+-- three buttons (UP, BACK, DOWN) sit below.
+
+local READER_TOP, READER_BOTTOM = 58, 682
+local READER_VIEW_H = READER_BOTTOM - READER_TOP
+local READER_BODY_RIGHT = 440
+local BAR_X, BAR_W = 452, 14
+local READER_BUTTON_Y, READER_BUTTON_H = 690, 42
+local LINE_H = {small = 18, medium = 24}
+M.READER_VIEW_H = READER_VIEW_H
+
+-- Every headline stacked top to bottom, in pixels from the top of the page:
+-- {height, tops = {y of each headline}, lines = {{y, text, size}}, rules = {y}}.
+-- A headline is: "MM-DD HH:MM  author - section", its title, its summary.
+function M.reader_layout(fonts, items, utc_offset)
+  local ui = {fonts = fonts}
+  local width = READER_BODY_RIGHT - LEFT
+  local lines, tops, rules, y = {}, {}, {}, 0
+  local function add(line, size)
+    lines[#lines + 1] = {y = y, text = line, size = size}
+    y = y + LINE_H[size]
+  end
+  for i, item in ipairs(items) do
+    tops[i] = y
+    local meta = {}
+    if item.epoch then meta[#meta + 1] = News.format_time(item.epoch, utc_offset) end
+    local who = item.author or ""
+    if item.section and item.section ~= "" then who = who ~= "" and (who .. " - " .. item.section) or item.section end
+    if who ~= "" then meta[#meta + 1] = who end
+    if #meta > 0 then add(table.concat(meta, "  "), "small") end
+    for _, line in ipairs(wrap_lines(ui, item.title, width, 1000, "medium")) do add(line, "medium") end
+    if item.summary and item.summary ~= "" then
+      y = y + 4
+      for _, line in ipairs(wrap_lines(ui, item.summary, width, 1000, "small")) do add(line, "small") end
+    end
+    y = y + 8
+    rules[#rules + 1] = y
+    y = y + 12
+  end
+  return {height = y, tops = tops, lines = lines, rules = rules}
+end
+
+-- Top and bottom y of the scroll bar's thumb for a page `height` px tall scrolled by `scroll`.
+function M.reader_thumb(height, scroll)
+  if height <= READER_VIEW_H then return READER_TOP, READER_BOTTOM end
+  local size = math.max(28, math.floor(READER_VIEW_H * READER_VIEW_H / height))
+  local top = READER_TOP + math.floor((READER_VIEW_H - size) * math.min(scroll, height - READER_VIEW_H) / (height - READER_VIEW_H))
+  return top, top + size
+end
+
+-- What a tap at (x, y) hits in the reader: "up", "back", "down" (buttons), "page_up" or
+-- "page_down" (the scroll bar above or below its thumb), or nil.
+function M.reader_hit(x, y, height, scroll)
+  if y >= READER_BUTTON_Y and y < READER_BUTTON_Y + READER_BUTTON_H then
+    if x >= LEFT and x <= 153 then return "up" end
+    if x >= 173 and x <= 308 then return "back" end
+    if x >= 328 and x <= RIGHT then return "down" end
+    return nil
+  end
+  if x >= BAR_X - 6 and y >= READER_TOP and y < READER_BOTTOM then
+    local top, bottom = M.reader_thumb(height, scroll)
+    if y < top then return "page_up" end
+    if y >= bottom then return "page_down" end
+  end
+  return nil
+end
+
+local function draw_reader(ui, view)
+  local reader = view.reader
+  text(ui, LEFT, 16, "TODAY'S NEWS", "medium")
+  text_right(ui, RIGHT, 22, #reader.items .. " items", "small")
+  rule(ui, 50)
+  if #reader.items == 0 then
+    text_center(ui, 240, 340, "No news yet", "medium")
+  end
+  local layout = reader.layout
+  for _, line in ipairs(layout.lines) do
+    local y = line.y - reader.scroll
+    if y >= 0 and y + LINE_H[line.size] <= READER_VIEW_H then text(ui, LEFT, READER_TOP + y, line.text, line.size) end
+  end
+  for _, ry in ipairs(layout.rules) do
+    local y = ry - reader.scroll
+    if y >= 0 and y < READER_VIEW_H then ui.g:line(LEFT, READER_TOP + y, READER_BODY_RIGHT, READER_TOP + y) end
+  end
+  ui.g:rect(BAR_X, READER_TOP, BAR_W, READER_VIEW_H)
+  local top, bottom = M.reader_thumb(layout.height, reader.scroll)
+  ui.g:rect(BAR_X + 2, top + 2, BAR_W - 4, bottom - top - 4, {fill = true})
+  for _, button in ipairs({{LEFT, 135, "UP"}, {173, 135, "BACK"}, {328, 134, "DOWN"}}) do
+    ui.g:rect(button[1], READER_BUTTON_Y, button[2], READER_BUTTON_H)
+    text_center(ui, button[1] + button[2] / 2, READER_BUTTON_Y + 10, button[3], "medium")
+  end
+end
+
 -- Draw the whole dashboard. May raise; the caller is expected to pcall it.
 function M.draw(g, fonts, state, view)
   local ui = {g = g, fonts = fonts}
   g:clear(0)
+  if view.reader then
+    draw_reader(ui, view)
+    return
+  end
   if view.selecting then
     local title = view.selecting == "chart" and "SELECT CHART ASSET" or ("SELECT ASSET FOR ROW " .. view.selecting)
     text(ui, LEFT, 20, title, "medium")
@@ -1381,8 +1524,8 @@ end
 --   xmr     CoinGecko /coins/markets    XMR price + 24 h sparkline (when XMR is watched)
 --   global  CoinGecko /global           market cap, volume, BTC dominance
 --   fng     Alternative.me              Fear & Greed
---   news    CoinDesk RSS                top headlines: one rotates under the market strip, all three
---                                       replace the chart while the NEWS tab is selected
+--   news    CoinDesk RSS                headlines: today's roll in one line under the market strip,
+--                                       all of them (with summaries) are in the reader page
 -- All active sources follow the user's auto-refresh interval; failures use backoff.
 --
 -- Each source is independent: a failure marks only its own block "cached" /
@@ -1406,9 +1549,6 @@ local REFRESH_OPTIONS = {
   {sec = 300, label = "AUTO 5 MIN"},
 }
 local DEFAULT_REFRESH_SEC = 60
-
--- News is fetched again on selection when older than this (charts too).
-local NEWS_STALE_SEC = 1800
 
 -- Ignore a forced refresh of a source that was fetched less than this long ago.
 local MANUAL_MIN_GAP_SEC = 10
@@ -1437,16 +1577,18 @@ local state = {
   global_stats = {},    -- {market_cap, volume, btc_dominance}
   sentiment = {},       -- {value, label}
   trend = {},           -- [symbol] = hourly closes, oldest first (Binance symbols)
-  news = {},            -- {{title, epoch}, ...} newest first
+  news = {},            -- {{title, epoch, summary, author, section}, ...} newest first (see news.lua)
   chart = {},           -- [timeframe] = BTC candles {open, high, low, close, volume}
   src = {market = new_source(), trend = new_source(), xmr = new_source(), global = new_source(), fng = new_source(), news = new_source()},
   status = nil,         -- last unexpected error (startup / tick / input), shown at the bottom
 }
 
 -- User choices, persisted by storage.lua: auto-refresh interval and chart timeframe.
-local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT", show_news = false,
+local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
   assets = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"}}
 local selecting, asset_page, pending_assets = nil, 1, {}
+-- The news reader page: nil, or {scroll = pixels from the top}. Like the asset picker it covers the dashboard.
+local reading, reader_cache = nil, {}
 -- Keyboard focus is transient: dashboard targets use their semantic hit id and
 -- the picker uses its one-based row number.
 local focus, picker_focus = nil, nil
@@ -1503,16 +1645,39 @@ local function invalidate()
   if C then pcall(function() C:invalidate() end) end
 end
 
--- Ticker line under the market strip: one headline page at a time, played once per refresh.
--- Each page shows for TICKER_PAGE_MS, the last page of a headline for TICKER_PAUSE_MS; after the
--- last headline the line returns to headline 1, page 1 and stays still until the next refresh.
-local TICKER_PAGE_MS, TICKER_PAUSE_MS = 1000, 5000
-local ticker = {item = 1, page = 1, timer = nil}
+-- Local time zone offset in seconds, from the device clock; 0 when unavailable.
+local function news_offset()
+  local ok, t = pcall(function() return C.clock:now() end)
+  if not ok or type(t) ~= "table" or not tonumber(t.epoch_sec) then return 0 end
+  local local_min = (tonumber(t.hour) or 0) * 60 + (tonumber(t.minute) or 0)
+  local utc_min = math.floor(t.epoch_sec / 60) % 1440
+  local diff = (local_min - utc_min) % 1440
+  if diff > 720 then diff = diff - 1440 end
+  return diff * 60
+end
+
+-- Headlines dated today, newest first.
+local function today_news()
+  return News.today(state.news, now_sec(), news_offset())
+end
+
+-- Ticker line under the market strip: today's headlines roll one page at a time (see
+-- News.plan_cycle). The plan is rebuilt whenever the headlines in the cycle change; the
+-- timer keeps running while a modal page is open, it just draws nothing then.
+local TICKER_PAGE_SEC, TICKER_CYCLE_SEC = 2, 60
+local ticker = {items = {}, plan = {k = 0, steps = {}}, idx = 1, timer = nil, sig = ""}
 local schedule_ticker
 
-local function ticker_pages(item)
-  local headline = state.news[item]
-  return headline and #Renderer.ticker_pages(C and C.fonts, headline.title) or 0
+local function ticker_step()
+  return ticker.plan.steps[ticker.idx]
+end
+
+-- The headline, its page and the cycle size now on the ticker line, or nil.
+local function ticker_view()
+  local step = ticker_step()
+  local item = step and ticker.items[step.item]
+  if not item then return nil end
+  return {title = item.title, page = step.page, n = step.item, count = ticker.plan.k}
 end
 
 local function stop_ticker()
@@ -1520,33 +1685,45 @@ local function stop_ticker()
   ticker.timer = nil
 end
 
-local function ticker_step()
+local function advance_ticker()
   ticker.timer = nil
-  local moved = true
-  if ticker.page < ticker_pages(ticker.item) then
-    ticker.page = ticker.page + 1
-  elseif ticker.item < #state.news then
-    ticker.item, ticker.page = ticker.item + 1, 1
-  else
-    moved = ticker.item ~= 1 or ticker.page ~= 1
-    ticker.item, ticker.page = 1, 1
+  local before = ticker_step()
+  ticker.idx = ticker.idx % math.max(#ticker.plan.steps, 1) + 1
+  local after = ticker_step()
+  if after and before and (after.item ~= before.item or after.page ~= before.page) and not (selecting or reading) then
+    invalidate()
   end
-  if moved and not selecting then invalidate() end
-  if ticker.item ~= 1 or ticker.page ~= 1 then schedule_ticker() end
+  schedule_ticker()
 end
 
+-- Arm the timer for the current step. Nothing rolls in manual mode.
 schedule_ticker = function()
-  local last = ticker.page >= ticker_pages(ticker.item)
-  pcall(function()
-    ticker.timer = C:after(last and TICKER_PAUSE_MS or TICKER_PAGE_MS, ticker_step)
-  end)
+  stop_ticker()
+  local step = ticker_step()
+  if not step or prefs.refresh_sec <= 0 then return end
+  pcall(function() ticker.timer = C:after(math.floor(step.sec * 1000 + 0.5), advance_ticker) end)
 end
 
--- (Re)start the playback from headline 1, page 1.
-local function start_ticker()
-  stop_ticker()
-  ticker.item, ticker.page = 1, 1
-  if #state.news > 0 then schedule_ticker() end
+-- Recompute today's headlines and the rolling plan. A change in the cycle restarts it, at the
+-- headline that was showing when that is still part of it.
+local function rebuild_ticker()
+  local list = today_news()
+  local counts, titles = {}, {}
+  for i, item in ipairs(list) do counts[i] = #Renderer.ticker_pages(C and C.fonts, item.title) end
+  local plan = News.plan_cycle(counts, TICKER_PAGE_SEC, TICKER_CYCLE_SEC)
+  for i = 1, plan.k do titles[i] = list[i].title end
+  local sig = plan.k .. "|" .. table.concat(titles, "\n")
+  if sig == ticker.sig then
+    ticker.items = list
+    return
+  end
+  local step = ticker_step()
+  local current = step and ticker.items[step.item] and ticker.items[step.item].title
+  ticker.items, ticker.plan, ticker.sig, ticker.idx = list, plan, sig, 1
+  for i, planned in ipairs(plan.steps) do
+    if planned.page == 1 and list[planned.item].title == current then ticker.idx = i; break end
+  end
+  schedule_ticker()
 end
 
 -- A chart is fetched again on selection only when this old.
@@ -1669,7 +1846,7 @@ local function fetch(name)
       s.stamp = stamp_text() or s.stamp
       s.error = nil
       Storage.save_cache(C, state)
-      if name == "news" then start_ticker() end   -- fresh headlines: play the ticker once
+      if name == "news" then rebuild_ticker() end
     else
       s.fails = s.fails + 1
       s.next_try = now_sec() + Api.backoff_sec(s.fails)
@@ -1686,10 +1863,7 @@ end
 -- Sources the scheduler runs, prices first so they are the first thing on screen.
 -- Of the chart sources only the selected timeframe is active.
 local function active_sources()
-  -- The panel below the watchlist shows the chart or the headlines; only a visible chart runs.
-  -- Headlines always run: the ticker under the market strip shows them either way.
-  local sources = {"market", "trend"}
-  if not prefs.show_news then sources[#sources + 1] = chart_key(prefs.chart_asset, prefs.chart_tf) end
+  local sources = {"market", "trend", chart_key(prefs.chart_asset, prefs.chart_tf)}
   for _, symbol in ipairs(prefs.assets) do
     if symbol == Market.XMR_SYMBOL then sources[#sources + 1] = "xmr"; break end
   end
@@ -1743,12 +1917,13 @@ local function cycle_refresh()
   prefs.refresh_sec = REFRESH_OPTIONS[i % #REFRESH_OPTIONS + 1].sec
   Storage.save_prefs(C, prefs)
   apply_tick()
+  if prefs.refresh_sec <= 0 then ticker.idx = 1 end   -- manual: the line rests on the newest headline
+  schedule_ticker()
 end
 
 -- Footer tabs: show another chart timeframe, fetching it when it is missing or stale.
 local function select_timeframe(tf)
   prefs.chart_tf = tf
-  prefs.show_news = false
   Storage.save_prefs(C, prefs)
   local name = chart_key(prefs.chart_asset, tf)
   local s, now = state.src[name], now_sec()
@@ -1757,22 +1932,11 @@ local function select_timeframe(tf)
   end
 end
 
--- Footer tab: replace the chart with the headlines, fetching them when missing or stale.
-local function select_news()
-  prefs.show_news = true
-  Storage.save_prefs(C, prefs)
-  local s, now = state.src.news, now_sec()
-  if s.last_ok == 0 or s.fails > 0 or #state.news == 0 or (now > 0 and now - s.last_ok >= NEWS_STALE_SEC) then
-    fetch("news")
-  end
-end
-
 local function dashboard_targets()
-  local targets = {}
+  local targets = {"ticker"}
   for i = 1, #prefs.assets do targets[#targets + 1] = "asset:" .. i end
-  if not prefs.show_news then targets[#targets + 1] = "chart_asset" end
+  targets[#targets + 1] = "chart_asset"
   for _, tf in ipairs(Market.TIMEFRAMES) do targets[#targets + 1] = "tf:" .. tf end
-  targets[#targets + 1] = "news"
   targets[#targets + 1] = "interval"
   targets[#targets + 1] = "refresh"
   return targets
@@ -1852,10 +2016,69 @@ local function choose_picker_asset(row)
   end
 end
 
+-- The reader's page layout for today's headlines, rebuilt only when they change.
+local function reader_layout()
+  local list = today_news()
+  local titles = {}
+  for i, item in ipairs(list) do titles[i] = item.title end
+  local sig = table.concat(titles, "\n")
+  if reader_cache.sig ~= sig then
+    reader_cache = {sig = sig, items = list, layout = Renderer.reader_layout(C and C.fonts, list, news_offset())}
+  end
+  return reader_cache
+end
+
+local function reader_max_scroll()
+  return math.max(0, reader_layout().layout.height - Renderer.READER_VIEW_H)
+end
+
+local function scroll_reader(delta)
+  reading.scroll = math.max(0, math.min(reader_max_scroll(), reading.scroll + delta))
+end
+
+-- Open the reader at the headline the ticker is showing.
+local function open_reader()
+  local cache = reader_layout()
+  local step = ticker_step()
+  reading = {scroll = 0}
+  focus = nil
+  if step and cache.layout.tops[step.item] then scroll_reader(cache.layout.tops[step.item]) end
+end
+
+local READER_KEY_STEP = 72
+
+-- Reader input: swipes and taps on the scroll bar and buttons, side keys. ev is a pointer
+-- release or a key press.
+local function reader_input(ev)
+  local layout = reader_layout().layout
+  local page = Renderer.READER_VIEW_H - 36
+  local action
+  if ev.type == "pointer" then
+    if ev.gesture == "swipe_up" or ev.gesture == "swipe_down" then
+      scroll_reader((tonumber(ev.down_y) or 0) - (tonumber(ev.y) or 0))
+      return
+    end
+    action = Renderer.reader_hit(tonumber(ev.x) or 0, tonumber(ev.y) or 0, layout.height, reading.scroll)
+  elseif ev.key == "up" then
+    action = "line_up"
+  elseif ev.key == "down" then
+    action = "line_down"
+  elseif ev.key == "ok" then
+    action = "back"
+  end
+  if action == "back" then reading = nil
+  elseif action == "up" or action == "page_up" then scroll_reader(-page)
+  elseif action == "down" or action == "page_down" then scroll_reader(page)
+  elseif action == "line_up" then scroll_reader(-READER_KEY_STEP)
+  elseif action == "line_down" then scroll_reader(READER_KEY_STEP) end
+end
+
 -- Run one semantic dashboard action. Pointer and keyboard activation share this
 -- path so their observable behaviour remains identical.
 local function activate_target(hit)
-  if hit == "refresh" then
+  if hit == "ticker" then
+    if #state.news > 0 then open_reader() end
+  elseif hit == "refresh" then
     refresh_all()
   elseif hit == "interval" then
     cycle_refresh()
@@ -1863,7 +2086,6 @@ local function activate_target(hit)
     local tf = hit:match("^tf:(%w+)$")
     local row = hit:match("^asset:(%d+)$")
     if tf then select_timeframe(tf)
-    elseif hit == "news" then select_news()
     elseif row then open_picker(tonumber(row))
     elseif hit == "chart_asset" then open_picker("chart") end
   end
@@ -1876,17 +2098,6 @@ local function first_error()
   end
 end
 
--- Local time zone offset in seconds, from the device clock; 0 when unavailable.
-local function news_offset()
-  local ok, t = pcall(function() return C.clock:now() end)
-  if not ok or type(t) ~= "table" or not tonumber(t.epoch_sec) then return 0 end
-  local local_min = (tonumber(t.hour) or 0) * 60 + (tonumber(t.minute) or 0)
-  local utc_min = math.floor(t.epoch_sec / 60) % 1440
-  local diff = (local_min - utc_min) % 1440
-  if diff > 720 then diff = diff - 1440 end
-  return diff * 60
-end
-
 -- Freshness flag per block, for the renderer.
 local function build_view()
   local src = state.src
@@ -1897,10 +2108,8 @@ local function build_view()
     error = state.status or first_error(),
     clock = clock_text(),
     chart_tf = prefs.chart_tf,
-    show_news = prefs.show_news,
-    ticker_item = ticker.item,
-    ticker_page = ticker.page,
-    news_offset = news_offset(),
+    ticker = ticker_view(),
+    reader = reading and {items = reader_layout().items, scroll = reading.scroll, layout = reader_layout().layout} or nil,
     chart_asset = Market.asset(prefs.chart_asset),
     chart_key = chart_key(prefs.chart_asset, prefs.chart_tf),
     assets = selected_assets(),
@@ -1909,7 +2118,6 @@ local function build_view()
     focus = focus,
     picker_focus = picker_focus,
     flags = {
-      news = Api.health(src.news, #state.news > 0),
       chart = Api.health(src[chart_key(prefs.chart_asset, prefs.chart_tf)], state.chart[chart_key(prefs.chart_asset, prefs.chart_tf)] ~= nil),
       market = Api.health(src.market, state.market.BTCUSDT ~= nil),
       trend = Api.health(src.trend, state.trend.BTCUSDT ~= nil),
@@ -1932,7 +2140,6 @@ function on_load(c)
         if Market.asset(saved.assets[i]) then prefs.assets[i] = saved.assets[i] end
       end
     end
-    prefs.show_news = saved.show_news == true
     if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
     for _, tf in ipairs(Market.TIMEFRAMES) do
       if saved.chart_tf == tf then prefs.chart_tf = tf end
@@ -1940,7 +2147,7 @@ function on_load(c)
     apply_tick()
     Api.hold_wifi(C)
     refresh_due()
-    start_ticker()   -- plays the cached headlines until fresh ones arrive
+    rebuild_ticker()   -- cached headlines roll until fresh ones arrive
   end)
   if not ok then state.status = "Startup: " .. tostring(err) end
 end
@@ -1948,6 +2155,7 @@ end
 -- Host hook: periodic tick (period set by C:set_tick). Never called in manual mode.
 function on_tick(c, dt)
   state.status = nil
+  rebuild_ticker()   -- also moves the cycle on at midnight
   local ok, err = pcall(refresh_due)
   if not ok then state.status = "Tick error: " .. tostring(err) end
 end
@@ -1967,6 +2175,12 @@ function on_input(c, ev)
   state.status = nil
   local ok, err = pcall(function()
     if type(ev) ~= "table" then return end
+    if reading then
+      if (ev.type == "pointer" and ev.phase == "up") or (ev.type == "key" and ev.phase ~= "up" and ev.phase ~= "repeat") then
+        reader_input(ev)
+      end
+      return
+    end
     if ev.type == "pointer" and ev.phase == "up" then
       focus = nil
       last_picker_press = nil
@@ -1988,7 +2202,7 @@ function on_input(c, ev)
         end
         return
       end
-      activate_target(Renderer.hit_test(x, y, prefs.show_news))
+      activate_target(Renderer.hit_test(x, y))
     elseif ev.type == "key" then
       local key = ev.key
       if ev.phase == "repeat" then return end

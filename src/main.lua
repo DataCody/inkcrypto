@@ -18,8 +18,8 @@
 --   xmr     CoinGecko /coins/markets    XMR price + 24 h sparkline (when XMR is watched)
 --   global  CoinGecko /global           market cap, volume, BTC dominance
 --   fng     Alternative.me              Fear & Greed
---   news    CoinDesk RSS                top headlines: one rotates under the market strip, all three
---                                       replace the chart while the NEWS tab is selected
+--   news    CoinDesk RSS                headlines: today's roll in one line under the market strip,
+--                                       all of them (with summaries) are in the reader page
 -- All active sources follow the user's auto-refresh interval; failures use backoff.
 --
 -- Each source is independent: a failure marks only its own block "cached" /
@@ -43,9 +43,6 @@ local REFRESH_OPTIONS = {
   {sec = 300, label = "AUTO 5 MIN"},
 }
 local DEFAULT_REFRESH_SEC = 60
-
--- News is fetched again on selection when older than this (charts too).
-local NEWS_STALE_SEC = 1800
 
 -- Ignore a forced refresh of a source that was fetched less than this long ago.
 local MANUAL_MIN_GAP_SEC = 10
@@ -74,16 +71,18 @@ local state = {
   global_stats = {},    -- {market_cap, volume, btc_dominance}
   sentiment = {},       -- {value, label}
   trend = {},           -- [symbol] = hourly closes, oldest first (Binance symbols)
-  news = {},            -- {{title, epoch}, ...} newest first
+  news = {},            -- {{title, epoch, summary, author, section}, ...} newest first (see news.lua)
   chart = {},           -- [timeframe] = BTC candles {open, high, low, close, volume}
   src = {market = new_source(), trend = new_source(), xmr = new_source(), global = new_source(), fng = new_source(), news = new_source()},
   status = nil,         -- last unexpected error (startup / tick / input), shown at the bottom
 }
 
 -- User choices, persisted by storage.lua: auto-refresh interval and chart timeframe.
-local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT", show_news = false,
+local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
   assets = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"}}
 local selecting, asset_page, pending_assets = nil, 1, {}
+-- The news reader page: nil, or {scroll = pixels from the top}. Like the asset picker it covers the dashboard.
+local reading, reader_cache = nil, {}
 -- Keyboard focus is transient: dashboard targets use their semantic hit id and
 -- the picker uses its one-based row number.
 local focus, picker_focus = nil, nil
@@ -140,16 +139,39 @@ local function invalidate()
   if C then pcall(function() C:invalidate() end) end
 end
 
--- Ticker line under the market strip: one headline page at a time, played once per refresh.
--- Each page shows for TICKER_PAGE_MS, the last page of a headline for TICKER_PAUSE_MS; after the
--- last headline the line returns to headline 1, page 1 and stays still until the next refresh.
-local TICKER_PAGE_MS, TICKER_PAUSE_MS = 1000, 5000
-local ticker = {item = 1, page = 1, timer = nil}
+-- Local time zone offset in seconds, from the device clock; 0 when unavailable.
+local function news_offset()
+  local ok, t = pcall(function() return C.clock:now() end)
+  if not ok or type(t) ~= "table" or not tonumber(t.epoch_sec) then return 0 end
+  local local_min = (tonumber(t.hour) or 0) * 60 + (tonumber(t.minute) or 0)
+  local utc_min = math.floor(t.epoch_sec / 60) % 1440
+  local diff = (local_min - utc_min) % 1440
+  if diff > 720 then diff = diff - 1440 end
+  return diff * 60
+end
+
+-- Headlines dated today, newest first.
+local function today_news()
+  return News.today(state.news, now_sec(), news_offset())
+end
+
+-- Ticker line under the market strip: today's headlines roll one page at a time (see
+-- News.plan_cycle). The plan is rebuilt whenever the headlines in the cycle change; the
+-- timer keeps running while a modal page is open, it just draws nothing then.
+local TICKER_PAGE_SEC, TICKER_CYCLE_SEC = 2, 60
+local ticker = {items = {}, plan = {k = 0, steps = {}}, idx = 1, timer = nil, sig = ""}
 local schedule_ticker
 
-local function ticker_pages(item)
-  local headline = state.news[item]
-  return headline and #Renderer.ticker_pages(C and C.fonts, headline.title) or 0
+local function ticker_step()
+  return ticker.plan.steps[ticker.idx]
+end
+
+-- The headline, its page and the cycle size now on the ticker line, or nil.
+local function ticker_view()
+  local step = ticker_step()
+  local item = step and ticker.items[step.item]
+  if not item then return nil end
+  return {title = item.title, page = step.page, n = step.item, count = ticker.plan.k}
 end
 
 local function stop_ticker()
@@ -157,33 +179,45 @@ local function stop_ticker()
   ticker.timer = nil
 end
 
-local function ticker_step()
+local function advance_ticker()
   ticker.timer = nil
-  local moved = true
-  if ticker.page < ticker_pages(ticker.item) then
-    ticker.page = ticker.page + 1
-  elseif ticker.item < #state.news then
-    ticker.item, ticker.page = ticker.item + 1, 1
-  else
-    moved = ticker.item ~= 1 or ticker.page ~= 1
-    ticker.item, ticker.page = 1, 1
+  local before = ticker_step()
+  ticker.idx = ticker.idx % math.max(#ticker.plan.steps, 1) + 1
+  local after = ticker_step()
+  if after and before and (after.item ~= before.item or after.page ~= before.page) and not (selecting or reading) then
+    invalidate()
   end
-  if moved and not selecting then invalidate() end
-  if ticker.item ~= 1 or ticker.page ~= 1 then schedule_ticker() end
+  schedule_ticker()
 end
 
+-- Arm the timer for the current step. Nothing rolls in manual mode.
 schedule_ticker = function()
-  local last = ticker.page >= ticker_pages(ticker.item)
-  pcall(function()
-    ticker.timer = C:after(last and TICKER_PAUSE_MS or TICKER_PAGE_MS, ticker_step)
-  end)
+  stop_ticker()
+  local step = ticker_step()
+  if not step or prefs.refresh_sec <= 0 then return end
+  pcall(function() ticker.timer = C:after(math.floor(step.sec * 1000 + 0.5), advance_ticker) end)
 end
 
--- (Re)start the playback from headline 1, page 1.
-local function start_ticker()
-  stop_ticker()
-  ticker.item, ticker.page = 1, 1
-  if #state.news > 0 then schedule_ticker() end
+-- Recompute today's headlines and the rolling plan. A change in the cycle restarts it, at the
+-- headline that was showing when that is still part of it.
+local function rebuild_ticker()
+  local list = today_news()
+  local counts, titles = {}, {}
+  for i, item in ipairs(list) do counts[i] = #Renderer.ticker_pages(C and C.fonts, item.title) end
+  local plan = News.plan_cycle(counts, TICKER_PAGE_SEC, TICKER_CYCLE_SEC)
+  for i = 1, plan.k do titles[i] = list[i].title end
+  local sig = plan.k .. "|" .. table.concat(titles, "\n")
+  if sig == ticker.sig then
+    ticker.items = list
+    return
+  end
+  local step = ticker_step()
+  local current = step and ticker.items[step.item] and ticker.items[step.item].title
+  ticker.items, ticker.plan, ticker.sig, ticker.idx = list, plan, sig, 1
+  for i, planned in ipairs(plan.steps) do
+    if planned.page == 1 and list[planned.item].title == current then ticker.idx = i; break end
+  end
+  schedule_ticker()
 end
 
 -- A chart is fetched again on selection only when this old.
@@ -306,7 +340,7 @@ local function fetch(name)
       s.stamp = stamp_text() or s.stamp
       s.error = nil
       Storage.save_cache(C, state)
-      if name == "news" then start_ticker() end   -- fresh headlines: play the ticker once
+      if name == "news" then rebuild_ticker() end
     else
       s.fails = s.fails + 1
       s.next_try = now_sec() + Api.backoff_sec(s.fails)
@@ -323,10 +357,7 @@ end
 -- Sources the scheduler runs, prices first so they are the first thing on screen.
 -- Of the chart sources only the selected timeframe is active.
 local function active_sources()
-  -- The panel below the watchlist shows the chart or the headlines; only a visible chart runs.
-  -- Headlines always run: the ticker under the market strip shows them either way.
-  local sources = {"market", "trend"}
-  if not prefs.show_news then sources[#sources + 1] = chart_key(prefs.chart_asset, prefs.chart_tf) end
+  local sources = {"market", "trend", chart_key(prefs.chart_asset, prefs.chart_tf)}
   for _, symbol in ipairs(prefs.assets) do
     if symbol == Market.XMR_SYMBOL then sources[#sources + 1] = "xmr"; break end
   end
@@ -380,12 +411,13 @@ local function cycle_refresh()
   prefs.refresh_sec = REFRESH_OPTIONS[i % #REFRESH_OPTIONS + 1].sec
   Storage.save_prefs(C, prefs)
   apply_tick()
+  if prefs.refresh_sec <= 0 then ticker.idx = 1 end   -- manual: the line rests on the newest headline
+  schedule_ticker()
 end
 
 -- Footer tabs: show another chart timeframe, fetching it when it is missing or stale.
 local function select_timeframe(tf)
   prefs.chart_tf = tf
-  prefs.show_news = false
   Storage.save_prefs(C, prefs)
   local name = chart_key(prefs.chart_asset, tf)
   local s, now = state.src[name], now_sec()
@@ -394,22 +426,11 @@ local function select_timeframe(tf)
   end
 end
 
--- Footer tab: replace the chart with the headlines, fetching them when missing or stale.
-local function select_news()
-  prefs.show_news = true
-  Storage.save_prefs(C, prefs)
-  local s, now = state.src.news, now_sec()
-  if s.last_ok == 0 or s.fails > 0 or #state.news == 0 or (now > 0 and now - s.last_ok >= NEWS_STALE_SEC) then
-    fetch("news")
-  end
-end
-
 local function dashboard_targets()
-  local targets = {}
+  local targets = {"ticker"}
   for i = 1, #prefs.assets do targets[#targets + 1] = "asset:" .. i end
-  if not prefs.show_news then targets[#targets + 1] = "chart_asset" end
+  targets[#targets + 1] = "chart_asset"
   for _, tf in ipairs(Market.TIMEFRAMES) do targets[#targets + 1] = "tf:" .. tf end
-  targets[#targets + 1] = "news"
   targets[#targets + 1] = "interval"
   targets[#targets + 1] = "refresh"
   return targets
@@ -489,10 +510,69 @@ local function choose_picker_asset(row)
   end
 end
 
+-- The reader's page layout for today's headlines, rebuilt only when they change.
+local function reader_layout()
+  local list = today_news()
+  local titles = {}
+  for i, item in ipairs(list) do titles[i] = item.title end
+  local sig = table.concat(titles, "\n")
+  if reader_cache.sig ~= sig then
+    reader_cache = {sig = sig, items = list, layout = Renderer.reader_layout(C and C.fonts, list, news_offset())}
+  end
+  return reader_cache
+end
+
+local function reader_max_scroll()
+  return math.max(0, reader_layout().layout.height - Renderer.READER_VIEW_H)
+end
+
+local function scroll_reader(delta)
+  reading.scroll = math.max(0, math.min(reader_max_scroll(), reading.scroll + delta))
+end
+
+-- Open the reader at the headline the ticker is showing.
+local function open_reader()
+  local cache = reader_layout()
+  local step = ticker_step()
+  reading = {scroll = 0}
+  focus = nil
+  if step and cache.layout.tops[step.item] then scroll_reader(cache.layout.tops[step.item]) end
+end
+
+local READER_KEY_STEP = 72
+
+-- Reader input: swipes and taps on the scroll bar and buttons, side keys. ev is a pointer
+-- release or a key press.
+local function reader_input(ev)
+  local layout = reader_layout().layout
+  local page = Renderer.READER_VIEW_H - 36
+  local action
+  if ev.type == "pointer" then
+    if ev.gesture == "swipe_up" or ev.gesture == "swipe_down" then
+      scroll_reader((tonumber(ev.down_y) or 0) - (tonumber(ev.y) or 0))
+      return
+    end
+    action = Renderer.reader_hit(tonumber(ev.x) or 0, tonumber(ev.y) or 0, layout.height, reading.scroll)
+  elseif ev.key == "up" then
+    action = "line_up"
+  elseif ev.key == "down" then
+    action = "line_down"
+  elseif ev.key == "ok" then
+    action = "back"
+  end
+  if action == "back" then reading = nil
+  elseif action == "up" or action == "page_up" then scroll_reader(-page)
+  elseif action == "down" or action == "page_down" then scroll_reader(page)
+  elseif action == "line_up" then scroll_reader(-READER_KEY_STEP)
+  elseif action == "line_down" then scroll_reader(READER_KEY_STEP) end
+end
+
 -- Run one semantic dashboard action. Pointer and keyboard activation share this
 -- path so their observable behaviour remains identical.
 local function activate_target(hit)
-  if hit == "refresh" then
+  if hit == "ticker" then
+    if #state.news > 0 then open_reader() end
+  elseif hit == "refresh" then
     refresh_all()
   elseif hit == "interval" then
     cycle_refresh()
@@ -500,7 +580,6 @@ local function activate_target(hit)
     local tf = hit:match("^tf:(%w+)$")
     local row = hit:match("^asset:(%d+)$")
     if tf then select_timeframe(tf)
-    elseif hit == "news" then select_news()
     elseif row then open_picker(tonumber(row))
     elseif hit == "chart_asset" then open_picker("chart") end
   end
@@ -513,17 +592,6 @@ local function first_error()
   end
 end
 
--- Local time zone offset in seconds, from the device clock; 0 when unavailable.
-local function news_offset()
-  local ok, t = pcall(function() return C.clock:now() end)
-  if not ok or type(t) ~= "table" or not tonumber(t.epoch_sec) then return 0 end
-  local local_min = (tonumber(t.hour) or 0) * 60 + (tonumber(t.minute) or 0)
-  local utc_min = math.floor(t.epoch_sec / 60) % 1440
-  local diff = (local_min - utc_min) % 1440
-  if diff > 720 then diff = diff - 1440 end
-  return diff * 60
-end
-
 -- Freshness flag per block, for the renderer.
 local function build_view()
   local src = state.src
@@ -534,10 +602,8 @@ local function build_view()
     error = state.status or first_error(),
     clock = clock_text(),
     chart_tf = prefs.chart_tf,
-    show_news = prefs.show_news,
-    ticker_item = ticker.item,
-    ticker_page = ticker.page,
-    news_offset = news_offset(),
+    ticker = ticker_view(),
+    reader = reading and {items = reader_layout().items, scroll = reading.scroll, layout = reader_layout().layout} or nil,
     chart_asset = Market.asset(prefs.chart_asset),
     chart_key = chart_key(prefs.chart_asset, prefs.chart_tf),
     assets = selected_assets(),
@@ -546,7 +612,6 @@ local function build_view()
     focus = focus,
     picker_focus = picker_focus,
     flags = {
-      news = Api.health(src.news, #state.news > 0),
       chart = Api.health(src[chart_key(prefs.chart_asset, prefs.chart_tf)], state.chart[chart_key(prefs.chart_asset, prefs.chart_tf)] ~= nil),
       market = Api.health(src.market, state.market.BTCUSDT ~= nil),
       trend = Api.health(src.trend, state.trend.BTCUSDT ~= nil),
@@ -569,7 +634,6 @@ function on_load(c)
         if Market.asset(saved.assets[i]) then prefs.assets[i] = saved.assets[i] end
       end
     end
-    prefs.show_news = saved.show_news == true
     if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
     for _, tf in ipairs(Market.TIMEFRAMES) do
       if saved.chart_tf == tf then prefs.chart_tf = tf end
@@ -577,7 +641,7 @@ function on_load(c)
     apply_tick()
     Api.hold_wifi(C)
     refresh_due()
-    start_ticker()   -- plays the cached headlines until fresh ones arrive
+    rebuild_ticker()   -- cached headlines roll until fresh ones arrive
   end)
   if not ok then state.status = "Startup: " .. tostring(err) end
 end
@@ -585,6 +649,7 @@ end
 -- Host hook: periodic tick (period set by C:set_tick). Never called in manual mode.
 function on_tick(c, dt)
   state.status = nil
+  rebuild_ticker()   -- also moves the cycle on at midnight
   local ok, err = pcall(refresh_due)
   if not ok then state.status = "Tick error: " .. tostring(err) end
 end
@@ -604,6 +669,12 @@ function on_input(c, ev)
   state.status = nil
   local ok, err = pcall(function()
     if type(ev) ~= "table" then return end
+    if reading then
+      if (ev.type == "pointer" and ev.phase == "up") or (ev.type == "key" and ev.phase ~= "up" and ev.phase ~= "repeat") then
+        reader_input(ev)
+      end
+      return
+    end
     if ev.type == "pointer" and ev.phase == "up" then
       focus = nil
       last_picker_press = nil
@@ -625,7 +696,7 @@ function on_input(c, ev)
         end
         return
       end
-      activate_target(Renderer.hit_test(x, y, prefs.show_news))
+      activate_target(Renderer.hit_test(x, y))
     elseif ev.type == "key" then
       local key = ev.key
       if ev.phase == "repeat" then return end

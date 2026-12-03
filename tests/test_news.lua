@@ -20,26 +20,85 @@ eq(N.clean("<![CDATA[As bitcoin wilts, there\226\128\153s a sector]]>"), "As bit
 eq(N.clean("A &amp; B &lt;C&gt; &quot;D&quot; &#8217;E&#39;"), "A & B <C> \"D\" 'E'", "entities")
 eq(N.clean("\226\128\156Quoted\226\128\157 \226\128\148 dash\226\128\166"), "\"Quoted\" - dash...", "typographic punctuation")
 eq(N.clean("caf\195\169  \n spaced"), "caf? spaced", "other non-ASCII and whitespace")
+eq(N.clean("x <b>bold</b> &lt;i&gt;it&lt;/i&gt; y", true), "x bold it y", "markup removed from summaries")
+eq(N.clean("price <$50k now"), "price <$50k now", "a lone < in a title stays")
 
--- parse_rss
-local rss = [==[<?xml version="1.0"?><rss><channel>
-<title>CoinDesk: Bitcoin, Ethereum, Crypto News</title>
-<item><title><![CDATA[First &amp; best]]></title><pubDate>Thu, 03 Dec 2026 12:10:56 +0000</pubDate></item>
-<item><title>Second</title></item>
-<item><title><![CDATA[   ]]></title></item>
-<item><pubDate>Thu, 03 Dec 2026 11:00:00 +0000</pubDate></item>
-<item><title>Third</title><pubDate>bad</pubDate></item>
-<item><title>Fourth</title></item>
-</channel></rss>]==]
+-- parse_rss: fields, quality filter, count
+local function item(title, extra)
+  return "<item><title>" .. title .. "</title>" .. (extra or "") .. "</item>"
+end
+local rss = "<?xml version=\"1.0\"?><rss><channel><title>CoinDesk: Bitcoin, Ethereum, Crypto News</title>" ..
+  item("<![CDATA[First &amp; best headline here]]>",
+    "<description><![CDATA[<p>The <b>summary</b> text.</p>]]></description><dc:creator><![CDATA[Ada Writer]]></dc:creator>" ..
+    "<category><![CDATA[Markets]]></category><category>News</category><pubDate>Thu, 03 Dec 2026 12:10:56 +0000</pubDate>") ..
+  item("Second headline of the day", "<category>Policy</category>") ..
+  item("Live updates: bitcoin nosedives again", "<category>Markets</category><category>Live News</category>") ..
+  item("Sponsored story about a token", "<category>Sponsored Content</category>") ..
+  item("Short one") ..
+  item("<![CDATA[   ]]>") ..
+  "<item><pubDate>Thu, 03 Dec 2026 11:00:00 +0000</pubDate></item>" ..
+  item("Second headline of the day!", "<category>Tech</category>") ..
+  item("Third headline, date is bad", "<pubDate>bad</pubDate>") ..
+  item("Fourth headline of the feed") ..
+  "</channel></rss>"
 local items = N.parse_rss(rss, 3)
-eq(#items, 3, "limited to count, blank and title-less items skipped")
-eq(items[1].title, "First & best", "first title")
-eq(items[1].epoch, N.parse_date("Thu, 03 Dec 2026 12:10:56 +0000"), "first epoch")
-eq(items[2].title, "Second", "item without a date")
-eq(items[2].epoch, nil, "no epoch")
-eq(items[3].title, "Third", "bad date")
+eq(#items, 3, "limited to count")
+eq(items[1].title, "First & best headline here", "title")
+eq(items[1].epoch, N.parse_date("Thu, 03 Dec 2026 12:10:56 +0000"), "epoch")
+eq(items[1].summary, "The summary text.", "summary")
+eq(items[1].author, "Ada Writer", "author")
+eq(items[1].section, "Markets", "section is the first category")
+eq(items[2].title, "Second headline of the day", "live, sponsored, short, blank and title-less items skipped")
+eq(items[2].section, "Policy", "section")
+eq(items[3].title, "Third headline, date is bad", "near-duplicate title skipped")
 eq(items[3].epoch, nil, "bad date has no epoch")
+eq(items[3].summary, "", "missing summary")
+eq(#N.parse_rss(rss), 4, "everything left by default")
 eq(N.parse_rss("<rss><channel><title>x</title></channel></rss>"), nil, "no items")
 eq(N.parse_rss(nil), nil, "non-string body")
+
+-- today / count_today: local dates, newest first, midnight, fallback
+local function at(date, time) return N.parse_date(date .. " " .. time .. " +0000") end
+local feed = {
+  {title = "newest", epoch = at("Thu, 03 Dec 2026", "13:30:00")},   -- 23:30 local (+10)
+  {title = "earlier today", epoch = at("Thu, 03 Dec 2026", "05:00:00")},   -- 15:00 local
+  {title = "no date"},
+  {title = "just before local midnight", epoch = at("Wed, 02 Dec 2026", "13:59:00")},   -- 23:59 on the 2nd
+  {title = "yesterday", epoch = at("Wed, 02 Dec 2026", "01:00:00")},
+}
+local now = at("Thu, 03 Dec 2026", "13:45:00")
+local today = N.today(feed, now, 10 * 3600)
+eq(#today, 2, "local date, not UTC date")
+eq(today[1].title, "newest", "newest first")
+eq(today[2].title, "earlier today", "second")
+eq(N.count_today(feed, now, 10 * 3600), 2, "count")
+eq(N.count_today(feed, now, 0), 2, "UTC: the 3rd holds two items too")
+eq(N.today(feed, at("Thu, 03 Dec 2026", "14:05:00"), 10 * 3600)[1].title, "newest", "after local midnight")
+eq(#N.today(feed, at("Fri, 04 Dec 2026", "03:00:00"), 10 * 3600), 3, "no item today: the newest three")
+eq(#N.today({}, now, 0), 0, "empty feed")
+
+-- plan_cycle
+local plan = N.plan_cycle({1, 1, 1, 1}, 2, 60)
+eq(plan.k, 4, "everything fits")
+eq(#plan.steps, 4, "one-page headlines are one step each")
+eq(plan.steps[1].sec, 15, "slot is 60 / K")
+plan = N.plan_cycle({2, 3}, 2, 60)
+eq(plan.k, 2, "two headlines")
+local sec_total, last = 0, nil
+for _, step in ipairs(plan.steps) do sec_total = sec_total + step.sec; last = step end
+eq(sec_total, 2 * 2 * 8 + 3 * 2 * 5, "passes repeat the pages: 30 s slots, 8 and 5 passes (rounded)")
+eq(plan.steps[1].page, 1, "starts at page 1")
+eq(plan.steps[2].page, 2, "then the next page")
+eq(plan.steps[3].page, 1, "and wraps to repeat")
+eq(plan.steps[3].item, 1, "still the same headline")
+-- Too many headlines for one minute: only the newest that fit, never cut short.
+local many = {}
+for i = 1, 20 do many[i] = 3 end
+plan = N.plan_cycle(many, 2, 60)
+eq(plan.k, 10, "ten three-page headlines fill a minute")
+eq(#plan.steps, 30, "one pass each")
+eq(plan.steps[#plan.steps].item, 10, "ends on the last of them")
+eq(N.plan_cycle({9}, 2, 60).k, 1, "a long headline always gets a slot")
+eq(N.plan_cycle({}, 2, 60).k, 0, "no headlines")
 
 print("test_news: ok")

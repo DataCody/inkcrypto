@@ -1,113 +1,99 @@
-# News panel design
+# Today's news ticker and reader design
 
 ## Goal
 
-Show recent crypto headlines on the dashboard without adding a page or
-shrinking any existing block. The BTC chart area becomes a switchable panel:
-the chart, or a list of news headlines.
+Show today's crypto headlines without taking space from the dashboard: one line
+under the market-cap strip rolls through them, and tapping it opens a scrollable
+page with every headline and its summary. This replaces the earlier `NEWS` chart
+tab, which is removed; the chart area shows only the chart again.
 
-## Layout
+## Data
 
-The panel occupies the existing chart area (y=510 to 724). Its tab row gains a
-fourth tab, `NEWS`, after `1H`, `1D` and `1Y`; the row moves left to make room.
-The rest of the dashboard is unchanged.
+Source: the CoinDesk RSS feed, fetched on every automatic tick and on manual
+refresh. The feed holds only the newest 25 items, so "today" is the part of
+those that falls on the device's local date; late in the day the earliest
+headlines drop out of the feed. Fetching the article pages is not possible: CoinDesk
+and The Block block automated requests (HTTP 429 / 403) and the others are
+hundreds of KB. The feed already carries a summary, so the reader shows that.
 
-With `NEWS` selected, the panel shows the three most recent headlines. Each
-shows a local `MM-DD HH:MM` time and up to two lines of title in a font slightly
-smaller than the dashboard body text; a longer title ends in `...`. The chart
-asset selector is hidden while `NEWS` is active, because the chart is not on
-screen, and it is skipped by key focus.
+Each item keeps `title`, `epoch`, `summary`, `author` and `section` (its first
+category). Text is cleaned for the device font: tags removed, entities decoded,
+typographic punctuation mapped to ASCII, whitespace collapsed.
 
-The selected tab is saved in preferences and restored at startup. Existing
-`1H` / `1D` / `1Y` behaviour is unchanged.
+Quality filter, applied while parsing (rules are constants in `news.lua`):
 
-## Headline ticker
+- Items in a blocked category are dropped: Live News / live_news (live blogs that
+  repeat), sponsored, press release, advertorial, opinion, podcast, video.
+- Titles shorter than 20 characters are dropped.
+- Near-duplicate titles (same first 40 letters and digits) keep only the newest.
 
-One line under the market-cap strip (y=114 to 139) shows one headline after a
-small loudspeaker mark drawn with lines, and its position `n/3` at the right end.
-Tapping it opens the `NEWS` panel. A CoinGecko status flag takes the line's place
-while that source has a problem. The ticker has no key-focus target; `NEWS` is the
-key route.
+`News.today(items, now, offset)` returns the items dated today in local time,
+newest first, and `News.count_today` its length (N). When there are none (just
+after midnight) the newest three items are used instead. The result is recomputed
+on every tick, so it rolls over at midnight without a fetch.
 
-A headline longer than the line is split by words into pages of one line each
-(at most four; the last is cut with `...`), balanced so the last page is not a
-stray word. Playback runs once per refresh: it starts whenever a news fetch
-succeeds (so on each host tick, a manual refresh, or selecting `NEWS` when it was
-stale) and at startup for cached headlines. There are no ticks, so no playback
-from a timer, in MANUAL mode:
+## Ticker line
 
-- It starts at headline 1, page 1, and moves through every page of every headline
-  using the host timer `ctx:after`. Each page shows for 1 s, except the last page
-  of a headline, which shows for 5 s before the next headline begins.
-- After the last headline's final page the ticker returns to headline 1, page 1
-  and stops, so the screen is still until the next refresh.
-- A new playback restarts from the beginning. Leaving the app
-  cancels the timer. No frame is requested while an asset picker is open.
+One line (y=114 to 139) after a small loudspeaker mark, with `n/K` at the right
+end. A headline longer than the line is split by words into pages of one line each
+(at most four, balanced so the last is not a stray word).
 
-Each page change is one screen frame. A cycle of three two-page headlines is six
-frames in about 18 s, so AUTO 1 MIN costs about nine extra frames a minute. The
-host forces a full-screen refresh after every 29 partial frames.
+Rolling is paced so that new headlines show up within about a minute and nothing
+is cut short:
 
-## Navigation
+- A page shows for 2 s.
+- The cycle takes today's newest headlines while their one-pass times (pages x 2 s)
+  add up to at most 60 s; that count is K (at least 1). All of today's headlines
+  when they fit, otherwise the newest K; older ones are in the reader.
+- Each headline's slot is 60 / K seconds. A headline of one page simply stays for
+  its slot (no redraw). A longer one repeats its pages every 2 s, whole passes only,
+  at least one, until the slot is used up.
+- After the last headline the cycle starts again at the newest one.
+- When a refresh changes the cycle, it is rebuilt and, if the headline that was
+  showing is still in it, playback continues from that headline's first page.
+- No rolling in MANUAL mode (the line shows the newest headline) and while the
+  reader or the asset picker is open; it resumes afterwards.
+- A CoinGecko status flag takes the line's place while that source has a problem.
 
-`NEWS` is the fourth entry in the tab group of the existing key-focus order, so
-Up/Down reaches it and OK selects it, like any other tab. Touch uses the same
-semantic hit id. No other key behaviour changes.
+Cost: a page change is one screen frame, so a cycle of multi-page headlines is up
+to 30 frames a minute. The host makes every 30th partial frame a full-screen
+refresh and the device does not sleep between them.
 
-## Refresh
+## Reader
 
-The news source is fetched on every automatic tick, because the ticker shows it
-whichever panel is selected. The chart source is fetched only while a chart
-timeframe is selected, so a hidden chart costs nothing. This adds one request to
-each tick over the all-sources auto-refresh design.
+Tapping the ticker line, or OK while it has key focus (it is the first target in
+the focus order), opens a full-screen page with every headline of today, newest
+first, positioned at the headline that was showing.
 
-- Selecting `NEWS` fetches immediately when there is no news yet, the last
-  fetch failed, or the data is older than 30 minutes.
-- The manual `REFRESH` action forces every active source, which includes news.
-- Failures use the existing per-source backoff and keep the last good headlines
-  with the existing `(cached)` flag.
-- The footer's `Refreshed at` still shows the global-stats time.
+Each entry shows `MM-DD HH:MM  author - section`, the full title, and the summary,
+separated by hairlines. A scroll bar runs along the right edge. The page scrolls by:
 
-## Data and parsing
+- swiping (the content follows the finger by the swipe distance),
+- tapping the bar above or below its thumb (one page),
+- the UP / DOWN buttons at the bottom, which page up and down,
+- the side keys Up / Down (a few lines).
 
-Source: the CoinDesk RSS feed (`https://www.coindesk.com/arc/outboundfeeds/rss/`),
-the first three `<item>` entries.
+BACK, or OK, closes it. The headline times use the device's local offset, taken
+from its clock.
 
-`api.lua` only decodes JSON today, so add a plain-text request next to
-`request_json`, sharing its queue, timeout and error handling, and a
-`fetch_news` wrapper. A pure parsing function in a new `news.lua` module (bundled
-like the others) extracts each item's `<title>` and `<pubDate>` with Lua
-patterns, and returns `{title, epoch}` entries.
+## Removed
 
-Parsing rules, from the live feed: titles are wrapped in `<![CDATA[...]]>`; they
-contain XML/HTML entities (for example `&amp;`) and typographic punctuation. The
-parser unwraps CDATA, decodes entities, and maps typographic quotes and dashes
-to ASCII so the device font does not show missing-glyph boxes. The RFC 822
-`pubDate` is converted to epoch seconds and formatted in the device's local
-time. The feed's own channel `<title>` is skipped.
-
-News is cached with the other data in `market.json`, so the panel is populated
-at startup.
+The `NEWS` tab, its panel, `show_news` preference and the `news` hit id. A saved
+`show_news` is ignored. The chart is fetched whenever its panel is visible, as it
+was before the news work, and the chart asset selector is always available.
 
 ## Constraints
 
-The feed is about 31 KB. Whether the device's HTTP layer accepts a response that
-large is not verified and must be checked on hardware. If it does not, the
-fallback is a smaller source or a ranged request, which would be a separate
-change.
+The feed is about 31 KB; whether the device accepts a response that large is
+unverified. Only the 25 newest items exist, so "today" can be incomplete late in
+the day.
 
 ## Verification
 
-Extend the unit and fake-host tests to cover:
-
-- `news.lua` parsing: CDATA, entities, typographic punctuation, a missing or
-  malformed item, and the channel title being skipped.
-- `NEWS` tab: it appears, persists, and the chart is not fetched while it is
-  selected; news is fetched on every tick.
-- Ticker: pagination of a long headline, the playback order and timings with a
-  fake timer, restart on a tick, rest on headline 1, and opening `NEWS` when tapped.
-- Immediate fetch on selection when stale, and failure keeping cached headlines
-  with backoff.
-- Key navigation reaches the `NEWS` tab.
-
-Run the Lua test suite after regenerating `index.lua`.
+- `news.lua`: parsing the new fields, the quality filter, `today` across midnight
+  and with a time zone offset, the fallback, and the cycle planner (K, passes,
+  single-page headlines).
+- App: rolling sequence with a fake timer, continuing a headline across a refresh,
+  stopping in MANUAL mode and while a modal page is open, opening the reader by
+  tap and by key, scrolling by swipe, bar, buttons and keys, and closing.
+- Emulator run against the live feed, with screenshots of the ticker and the reader.

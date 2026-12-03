@@ -1,10 +1,20 @@
 -- news.lua
--- Headlines from an RSS feed (CoinDesk): parsing, ASCII clean-up and time formatting.
--- Pure functions, no host access.
+-- Headlines from an RSS feed (CoinDesk): parsing, quality filter, "today" selection,
+-- the ticker's rolling plan, and time formatting. Pure functions, no host access.
 
 local M = {}
 
-M.COUNT = 3
+-- The feed holds about 25 items; read them all, "today" is picked from them.
+M.COUNT = 25
+M.MIN_TITLE = 20
+
+-- Categories that mark live blogs (the same story, updated over and over) and paid or
+-- non-news content. Compared in lower case.
+local BLOCKED_CATEGORIES = {}
+for _, name in ipairs({
+  "live news", "live_news", "sponsored", "sponsored content", "paid post", "press release", "press releases",
+  "advertorial", "opinion", "podcast", "podcasts", "video", "videos",
+}) do BLOCKED_CATEGORIES[name] = true end
 
 local MONTHS = {Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6, Jul = 7, Aug = 8, Sep = 9, Oct = 10, Nov = 11, Dec = 12}
 
@@ -64,11 +74,13 @@ function M.format_time(epoch, offset_sec)
 end
 
 -- Decode entities and reduce everything outside ASCII to a printable equivalent.
-function M.clean(s)
+-- `html`: the text may carry markup, which is removed (summaries; titles are plain text).
+function M.clean(s, html)
   s = s:gsub("^%s*<!%[CDATA%[(.-)%]%]>%s*$", "%1")
   s = s:gsub("&#[xX](%x+);", function(h) local c = tonumber(h, 16); return PUNCT_CODES[c] or (c < 128 and string.char(c) or "?") end)
   s = s:gsub("&#(%d+);", function(n) local c = tonumber(n); return PUNCT_CODES[c] or (c < 128 and string.char(c) or "?") end)
   s = s:gsub("&(%a+);", function(name) return NAMED[name] end)
+  if html then s = s:gsub("<[^>]*>", " ") end
   s = s:gsub("\226\128([\147\148\152\153\156\157\166])", function(b)
     return PUNCT_CODES[({["\147"] = 8211, ["\148"] = 8212, ["\152"] = 8216, ["\153"] = 8217, ["\156"] = 8220, ["\157"] = 8221, ["\166"] = 8230})[b]]
   end)
@@ -78,23 +90,97 @@ function M.clean(s)
   return (s:gsub("^ ", ""):gsub(" $", ""))
 end
 
--- First `count` items of an RSS document as {{title = "...", epoch = n or nil}, ...};
--- nil when none could be read. The channel's own <title> is outside any <item>.
+-- Letters and digits of `title`, lower case, first 40: two items sharing it are the same story.
+local function dedupe_key(title)
+  return (title:lower():gsub("[^%w]", ""):sub(1, 40))
+end
+
+-- Items of an RSS document as {{title, epoch (or nil), summary, author, section}, ...}, in
+-- feed order (newest first), after the quality filter, at most `count`; nil when none are left.
+-- The channel's own <title> is outside any <item>.
 function M.parse_rss(body, count)
   if type(body) ~= "string" then return nil end
-  local items = {}
+  local items, seen = {}, {}
   for item in body:gmatch("<item[%s>](.-)</item>") do
     local title = item:match("<title>(.-)</title>")
-    if title then
-      title = M.clean(title)
-      if title ~= "" then
-        items[#items + 1] = {title = title, epoch = M.parse_date(item:match("<pubDate>(.-)</pubDate>"))}
-      end
+    title = title and M.clean(title) or ""
+    local blocked, section = false, nil
+    for raw in item:gmatch("<category>(.-)</category>") do
+      local category = M.clean(raw)
+      section = section or category
+      if BLOCKED_CATEGORIES[category:lower()] then blocked = true end
+    end
+    local key = dedupe_key(title)
+    if not blocked and #title >= M.MIN_TITLE and not seen[key] then
+      seen[key] = true
+      items[#items + 1] = {
+        title = title,
+        epoch = M.parse_date(item:match("<pubDate>(.-)</pubDate>")),
+        summary = M.clean(item:match("<description>(.-)</description>") or "", true),
+        author = M.clean(item:match("<dc:creator>(.-)</dc:creator>") or ""),
+        section = section or "",
+      }
     end
     if #items >= (count or M.COUNT) then break end
   end
   if #items == 0 then return nil end
   return items
+end
+
+-- The items dated today in the local time zone (`offset_sec` from UTC), newest first. When
+-- there are none, e.g. just after midnight, the newest three, so the ticker is never empty.
+function M.today(items, now_epoch, offset_sec)
+  offset_sec = tonumber(offset_sec) or 0
+  local day = math.floor((now_epoch + offset_sec) / 86400)
+  local list = {}
+  for i, item in ipairs(items) do
+    if item.epoch and math.floor((item.epoch + offset_sec) / 86400) == day then list[#list + 1] = {item = item, i = i} end
+  end
+  table.sort(list, function(a, b)
+    if a.item.epoch ~= b.item.epoch then return a.item.epoch > b.item.epoch end
+    return a.i < b.i
+  end)
+  local out = {}
+  for _, entry in ipairs(list) do out[#out + 1] = entry.item end
+  if #out == 0 then
+    for i = 1, math.min(3, #items) do out[i] = items[i] end
+  end
+  return out
+end
+
+-- How many headlines belong to today.
+function M.count_today(items, now_epoch, offset_sec)
+  return #M.today(items, now_epoch, offset_sec)
+end
+
+-- Rolling plan for the ticker line. `page_counts[i]` is how many one-line pages headline i
+-- (newest first) needs. A page shows for `page_sec`. The cycle takes the newest headlines whose
+-- single pass (pages x page_sec) adds up to at most `cycle_sec` (at least one), gives each the
+-- same slot of cycle_sec / K, and fills it: a one-page headline stays put, a longer one repeats
+-- its pages in whole passes (at least one) until the slot is used up.
+-- Returns {k = K, steps = {{item, page, sec}, ...}}; the steps repeat from the start.
+function M.plan_cycle(page_counts, page_sec, cycle_sec)
+  local k, total = 0, 0
+  for i, pages in ipairs(page_counts) do
+    local pass = math.max(1, pages) * page_sec
+    if k > 0 and total + pass > cycle_sec then break end
+    k, total = i, total + pass
+  end
+  local steps = {}
+  if k == 0 then return {k = 0, steps = steps} end
+  local slot = cycle_sec / k
+  for i = 1, k do
+    local pages = math.max(1, page_counts[i])
+    if pages == 1 then
+      steps[#steps + 1] = {item = i, page = 1, sec = slot}
+    else
+      local passes = math.max(1, math.floor(slot / (pages * page_sec) + 0.5))
+      for _ = 1, passes do
+        for page = 1, pages do steps[#steps + 1] = {item = i, page = page, sec = page_sec} end
+      end
+    end
+  end
+  return {k = k, steps = steps}
 end
 
 return M
