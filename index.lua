@@ -878,6 +878,16 @@ local function shorten(ui, s, width)
   return s .. "..."
 end
 
+local TICKER_INDENT = 24   -- headline text starts right of the speaker mark
+
+-- Small loudspeaker mark, 17 px wide and 14 tall, drawn as lines so it does not depend on font glyphs.
+local function speaker_mark(ui, x, y)
+  ui.g:rect(x, y + 4, 4, 6, {fill = true})
+  ui.g:polyline({x + 4, y + 4, x + 9, y, x + 9, y + 13, x + 4, y + 9})
+  ui.g:line(x + 12, y + 4, x + 12, y + 9)
+  ui.g:line(x + 15, y + 2, x + 15, y + 11)
+end
+
 -- Global strip -------------------------------------------------------------------
 
 local function draw_global(ui, state, view)
@@ -900,8 +910,9 @@ local function draw_global(ui, state, view)
   elseif #state.news > 0 then
     local n = (view.ticker_index - 1) % #state.news + 1
     local count = n .. "/" .. #state.news
-    local room = RIGHT - LEFT - text_width(ui, count, "small") - 10
-    text(ui, LEFT, 116, shorten(ui, state.news[n].title, room), "small")
+    local room = RIGHT - LEFT - TICKER_INDENT - text_width(ui, count, "small") - 10
+    speaker_mark(ui, LEFT, 118)
+    text(ui, LEFT + TICKER_INDENT, 116, shorten(ui, state.news[n].title, room), "small")
     text_right(ui, RIGHT, 116, count, "small")
   end
   rule(ui, 140)

@@ -23,8 +23,8 @@ The selected tab is saved in preferences and restored at startup. Existing
 
 ## Headline ticker
 
-One line under the market-cap strip (y=114 to 139) shows one headline, cut to fit
-with `...`, and its position `n/3` at the right end. The shown headline moves to
+One line under the market-cap strip (y=114 to 139) shows one headline after a
+small loudspeaker mark drawn with lines, cut to fit with `...`, and its position `n/3` at the right end. The shown headline moves to
 the next one on each host tick (no ticks in MANUAL mode), so the line changes only
 when the screen is redrawing anyway; there is no animation. Tapping it opens the
 `NEWS` panel. A CoinGecko status flag takes the line's place while that source has
