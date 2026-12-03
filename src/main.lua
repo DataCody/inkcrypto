@@ -158,7 +158,7 @@ end
 -- Ticker line under the market strip: today's headlines roll one page at a time (see
 -- News.plan_cycle). The plan is rebuilt whenever the headlines in the cycle change; the
 -- timer keeps running while a modal page is open, it just draws nothing then.
-local TICKER_PAGE_SEC, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS = 2, 60, 5
+local TICKER_CYCLE_SEC, TICKER_MAX_ITEMS = 60, 5
 local ticker = {items = {}, plan = {k = 0, steps = {}}, idx = 1, timer = nil, sig = ""}
 local schedule_ticker
 
@@ -202,9 +202,12 @@ end
 -- headline that was showing when that is still part of it.
 local function rebuild_ticker()
   local list = today_news()
-  local counts, titles = {}, {}
-  for i, item in ipairs(list) do counts[i] = #Renderer.ticker_pages(C and C.fonts, item.title) end
-  local plan = News.plan_cycle(counts, TICKER_PAGE_SEC, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS)
+  local page_secs, titles = {}, {}
+  for i, item in ipairs(list) do
+    page_secs[i] = {}
+    for page, line in ipairs(Renderer.ticker_pages(C and C.fonts, item.title)) do page_secs[i][page] = News.page_seconds(line) end
+  end
+  local plan = News.plan_cycle(page_secs, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS)
   for i = 1, plan.k do titles[i] = list[i].title end
   local sig = plan.k .. "|" .. table.concat(titles, "\n")
   if sig == ticker.sig then

@@ -698,18 +698,35 @@ function M.count_today(items, now_epoch, offset_sec)
   return #M.today(items, now_epoch, offset_sec)
 end
 
--- Rolling plan for the ticker line. `page_counts[i]` is how many one-line pages headline i
--- (newest first) needs. A page shows for `page_sec`. The cycle takes the newest headlines whose
--- single pass (pages x page_sec) adds up to at most `cycle_sec` (at least one, at most
--- `max_items` when given), gives each the
--- same slot of cycle_sec / K, and fills it: a one-page headline stays put, a longer one repeats
--- its pages in whole passes (at least one) until the slot is used up.
+-- How long one ticker page stays on screen: a fixed allowance for the screen update and for the
+-- eye to land on the new text, plus the characters at a reading rate that is easy for a glance.
+-- 17 characters per second is Netflix's reading-speed limit for children's subtitles (20 for
+-- adults); the 0.8 s allowance is an estimate for the e-ink refresh, not a measured value.
+M.READ_CPS = 17
+M.PAGE_OVERHEAD_SEC = 0.8
+M.MIN_PAGE_SEC = 2
+
+function M.page_seconds(text)
+  return math.max(M.MIN_PAGE_SEC, M.PAGE_OVERHEAD_SEC + #text / M.READ_CPS)
+end
+
+-- Rolling plan for the ticker line. `page_secs[i]` lists how long each one-line page of
+-- headline i (newest first) must stay (see page_seconds). The cycle takes the newest headlines
+-- whose single pass (all their pages once) adds up to at most `cycle_sec` (at least one, at most
+-- `max_items` when given), gives each the same slot of cycle_sec / K, and fills it: a one-page
+-- headline stays put; a longer one repeats its pages in whole passes (at least one), and the
+-- last page stays on for what is left of the slot.
 -- Returns {k = K, steps = {{item, page, sec}, ...}}; the steps repeat from the start.
-function M.plan_cycle(page_counts, page_sec, cycle_sec, max_items)
+function M.plan_cycle(page_secs, cycle_sec, max_items)
+  local function pass_sec(i)
+    local sum = 0
+    for _, sec in ipairs(page_secs[i]) do sum = sum + sec end
+    return sum
+  end
   local k, total = 0, 0
-  for i, pages in ipairs(page_counts) do
+  for i = 1, #page_secs do
     if max_items and i > max_items then break end
-    local pass = math.max(1, pages) * page_sec
+    local pass = pass_sec(i)
     if k > 0 and total + pass > cycle_sec then break end
     k, total = i, total + pass
   end
@@ -717,15 +734,21 @@ function M.plan_cycle(page_counts, page_sec, cycle_sec, max_items)
   if k == 0 then return {k = 0, steps = steps} end
   local slot = cycle_sec / k
   for i = 1, k do
-    local pages = math.max(1, page_counts[i])
-    if pages == 1 then
+    local pages = page_secs[i]
+    local first, used = #steps + 1, 0
+    if #pages <= 1 then
       steps[#steps + 1] = {item = i, page = 1, sec = slot}
+      used = slot
     else
-      local passes = math.max(1, math.floor(slot / (pages * page_sec) + 0.5))
-      for _ = 1, passes do
-        for page = 1, pages do steps[#steps + 1] = {item = i, page = page, sec = page_sec} end
+      local pass = pass_sec(i)
+      for _ = 1, math.max(1, math.floor(slot / pass + 0.5)) do
+        for page, sec in ipairs(pages) do
+          steps[#steps + 1] = {item = i, page = page, sec = sec}
+          used = used + sec
+        end
       end
     end
+    if used < slot then steps[#steps].sec = steps[#steps].sec + (slot - used) end
   end
   return {k = k, steps = steps}
 end
@@ -1665,7 +1688,7 @@ end
 -- Ticker line under the market strip: today's headlines roll one page at a time (see
 -- News.plan_cycle). The plan is rebuilt whenever the headlines in the cycle change; the
 -- timer keeps running while a modal page is open, it just draws nothing then.
-local TICKER_PAGE_SEC, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS = 2, 60, 5
+local TICKER_CYCLE_SEC, TICKER_MAX_ITEMS = 60, 5
 local ticker = {items = {}, plan = {k = 0, steps = {}}, idx = 1, timer = nil, sig = ""}
 local schedule_ticker
 
@@ -1709,9 +1732,12 @@ end
 -- headline that was showing when that is still part of it.
 local function rebuild_ticker()
   local list = today_news()
-  local counts, titles = {}, {}
-  for i, item in ipairs(list) do counts[i] = #Renderer.ticker_pages(C and C.fonts, item.title) end
-  local plan = News.plan_cycle(counts, TICKER_PAGE_SEC, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS)
+  local page_secs, titles = {}, {}
+  for i, item in ipairs(list) do
+    page_secs[i] = {}
+    for page, line in ipairs(Renderer.ticker_pages(C and C.fonts, item.title)) do page_secs[i][page] = News.page_seconds(line) end
+  end
+  local plan = News.plan_cycle(page_secs, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS)
   for i = 1, plan.k do titles[i] = list[i].title end
   local sig = plan.k .. "|" .. table.concat(titles, "\n")
   if sig == ticker.sig then

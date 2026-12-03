@@ -119,20 +119,26 @@ assert(screen():find("Fed & bitcoin: calm before the storm", 1, true), "ticker s
 assert(not screen():find("Live updates", 1, true), "the live blog is filtered out")
 eq(pending_timers(), 1, "ticker rolling started on load")
 
--- Rolling: the one-page headline stays for its 30 s slot, the long one repeats its two pages every
--- 2 s (eight passes fill its slot), then the cycle starts again.
+-- Rolling: the one-page headline stays for its 30 s slot, the long one repeats its two pages, each
+-- for as long as its characters need (0.8 s + 17 characters a second), then the cycle starts again.
 eq(run_timer(), 30000, "slot of a one-page headline is 60 s / 2")
 on_draw(C, g)
 assert(screen():find("Second headline", 1, true) and not screen():find("Fed & bitcoin", 1, true), "ticker moves to the second headline")
 assert(not screen():find("ticker", 1, true), "first page of a long headline")
 local before = invalidations
-eq(run_timer(), 2000, "page interval is 2 s")
+local dwell = run_timer()
+assert(dwell > 2000 and dwell < 4000, "a page of about 35 characters stays 0.8 s + 35 / 17 s, not a fixed 2 s")
 assert(invalidations > before, "a page change redraws")
 on_draw(C, g)
 assert(screen():find("second line on the ticker", 1, true), "second page")
-for _ = 1, 15 do run_timer() end
-on_draw(C, g)
-assert(screen():find("Fed & bitcoin", 1, true) and not screen():find("Second headline", 1, true), "back at the newest headline after the passes")
+local runs = 0
+repeat
+  run_timer()
+  runs = runs + 1
+  on_draw(C, g)
+until screen():find("Fed & bitcoin", 1, true) or runs > 40
+assert(runs > 4 and runs <= 40, "the long headline repeats its pages before the cycle starts over")
+assert(not screen():find("Second headline", 1, true), "back at the newest headline after the passes")
 assert(not screen():find("1/2", 1, true) and not screen():find("%d/%d"), "no position counter")
 eq(pending_timers(), 1, "and it keeps rolling")
 
