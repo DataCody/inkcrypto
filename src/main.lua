@@ -18,7 +18,8 @@
 --   xmr     CoinGecko /coins/markets    XMR price + 24 h sparkline (when XMR is watched)
 --   global  CoinGecko /global           market cap, volume, BTC dominance
 --   fng     Alternative.me              Fear & Greed
---   news    CoinDesk RSS                top headlines; replaces the chart while the NEWS tab is selected
+--   news    CoinDesk RSS                top headlines: one rotates under the market strip, all three
+--                                       replace the chart while the NEWS tab is selected
 -- All active sources follow the user's auto-refresh interval; failures use backoff.
 --
 -- Each source is independent: a failure marks only its own block "cached" /
@@ -86,6 +87,8 @@ local selecting, asset_page, pending_assets = nil, 1, {}
 -- Keyboard focus is transient: dashboard targets use their semantic hit id and
 -- the picker uses its one-based row number.
 local focus, picker_focus = nil, nil
+-- Which headline the ticker line under the market strip shows; moves on every host tick.
+local ticker_index = 1
 local last_picker_press
 
 local function selected_assets()
@@ -275,12 +278,14 @@ end
 -- Sources the scheduler runs, prices first so they are the first thing on screen.
 -- Of the chart sources only the selected timeframe is active.
 local function active_sources()
-  -- The panel below the watchlist shows the chart or the news; only the visible one runs.
-  local sources = {"market", "trend", prefs.show_news and "news" or chart_key(prefs.chart_asset, prefs.chart_tf)}
+  -- The panel below the watchlist shows the chart or the headlines; only a visible chart runs.
+  -- Headlines always run: the ticker under the market strip shows them either way.
+  local sources = {"market", "trend"}
+  if not prefs.show_news then sources[#sources + 1] = chart_key(prefs.chart_asset, prefs.chart_tf) end
   for _, symbol in ipairs(prefs.assets) do
     if symbol == Market.XMR_SYMBOL then sources[#sources + 1] = "xmr"; break end
   end
-  sources[#sources + 1], sources[#sources + 2] = "global", "fng"
+  sources[#sources + 1], sources[#sources + 2], sources[#sources + 3] = "global", "fng", "news"
   return sources
 end
 
@@ -485,6 +490,7 @@ local function build_view()
     clock = clock_text(),
     chart_tf = prefs.chart_tf,
     show_news = prefs.show_news,
+    ticker_index = ticker_index,
     news_offset = news_offset(),
     chart_asset = Market.asset(prefs.chart_asset),
     chart_key = chart_key(prefs.chart_asset, prefs.chart_tf),
@@ -532,6 +538,7 @@ end
 -- Host hook: periodic tick (period set by C:set_tick). Never called in manual mode.
 function on_tick(c, dt)
   state.status = nil
+  ticker_index = ticker_index % math.max(#state.news, 1) + 1
   local ok, err = pcall(refresh_due)
   if not ok then state.status = "Tick error: " .. tostring(err) end
 end

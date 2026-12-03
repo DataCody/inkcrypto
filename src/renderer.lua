@@ -4,7 +4,8 @@
 -- the host has no grey. Coordinates are absolute pixels, top-left origin.
 --
 --   y=6    header: logo, pair, clock of the last redraw
---   y=62   global strip: market cap | 24 h volume | BTC dominance (CoinGecko), with dividers
+--   y=62   global strip: market cap | 24 h volume | BTC dominance (CoinGecko), with dividers,
+--          and below them one rotating headline (tap it to open NEWS)
 --   y=140  MARKET WATCH: column heads, then symbol, price, 24 h change, 24 h trend line
 --          (dashed = current price)
 --   y=346  FEAR & GREED gauge (left) and BTC 24H RANGE (right)
@@ -24,6 +25,7 @@
 --                 (Binance), xmr, global (CoinGecko), fng (Alternative.me)
 --   refresh_label text of the interval button
 --   chart_tf      selected chart timeframe, one of market.TIMEFRAMES
+--   ticker_index  which headline the line under the market strip shows (wraps around)
 --   show_news     true when the headlines replace the chart (flags.news is their freshness)
 --   news_offset   local time zone offset in seconds, for the headline times
 --   error         message for the bottom line, or nil
@@ -63,6 +65,7 @@ end
 -- What a pointer release at (x, y) hits: "refresh", "interval", "news", "tf:<timeframe>"
 -- or nil. `news_shown`: the chart is replaced by headlines, so its asset name is not a target.
 function M.hit_test(x, y, news_shown)
+  if y >= 112 and y < 140 then return "news" end   -- the headline ticker under the market strip
   if not news_shown and x >= 0 and x < 110 and y >= 510 and y <= 546 then return "chart_asset" end
   if x >= 0 and x < 82 and y >= 198 and y < 342 then
     return "asset:" .. (math.floor((y - 198) / 36) + 1)
@@ -219,9 +222,18 @@ local function draw_header(ui, view)
   rule(ui, 62)
 end
 
+-- `s` cut to fit `width` px with a trailing "..." only when it does not fit.
+local function shorten(ui, s, width)
+  if text_width(ui, s, "small") <= width then return s end
+  s = s:gsub("%.%.%.$", "")
+  while #s > 1 and text_width(ui, s .. "...", "small") > width do s = s:sub(1, -2) end
+  return s .. "..."
+end
+
 -- Global strip -------------------------------------------------------------------
 
-local function draw_global(ui, state, flags)
+local function draw_global(ui, state, view)
+  local flags = view.flags
   local gs = state.global_stats
   local columns = {
     {LEFT, "MARKET CAP", Indicators.fmt_big(gs.market_cap)},
@@ -234,7 +246,16 @@ local function draw_global(ui, state, flags)
   end
   ui.g:line(164, 70, 164, 112)
   ui.g:line(322, 70, 322, 112)
-  if flags.global then text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small") end
+  -- One line of rotating headline, "n/total" at its right end. A source problem takes its place.
+  if flags.global then
+    text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small")
+  elseif #state.news > 0 then
+    local n = (view.ticker_index - 1) % #state.news + 1
+    local count = n .. "/" .. #state.news
+    local room = RIGHT - LEFT - text_width(ui, count, "small") - 10
+    text(ui, LEFT, 116, shorten(ui, state.news[n].title, room), "small")
+    text_right(ui, RIGHT, 116, count, "small")
+  end
   rule(ui, 140)
 end
 
@@ -395,13 +416,6 @@ local function draw_tabs(ui, active)
   end
 end
 
--- `s` cut to fit `width` px, ending in "...".
-local function shorten(ui, s, width)
-  s = s:gsub("%.%.%.$", "")
-  while #s > 1 and text_width(ui, s .. "...", "small") > width do s = s:sub(1, -2) end
-  return s .. "..."
-end
-
 -- Headlines: `max_lines` lines of `s` wrapped to `width` px, the last one ending in "..." when cut.
 local function wrap_lines(ui, s, width, max_lines)
   local lines, line = {}, ""
@@ -416,7 +430,7 @@ local function wrap_lines(ui, s, width, max_lines)
   lines[#lines + 1] = line
   if #lines > max_lines then
     lines = {table.unpack(lines, 1, max_lines)}
-    lines[max_lines] = shorten(ui, lines[max_lines], width)
+    lines[max_lines] = shorten(ui, lines[max_lines] .. "...", width)
   end
   return lines
 end
@@ -574,7 +588,7 @@ function M.draw(g, fonts, state, view)
     return
   end
   draw_header(ui, view)
-  draw_global(ui, state, view.flags)
+  draw_global(ui, state, view)
   draw_watch(ui, state, view.flags, view.assets)
   rule(ui, 340)
   draw_sentiment(ui, state, view.flags)

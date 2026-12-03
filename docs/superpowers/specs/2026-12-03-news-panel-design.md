@@ -21,6 +21,15 @@ screen, and it is skipped by key focus.
 The selected tab is saved in preferences and restored at startup. Existing
 `1H` / `1D` / `1Y` behaviour is unchanged.
 
+## Headline ticker
+
+One line under the market-cap strip (y=114 to 139) shows one headline, cut to fit
+with `...`, and its position `n/3` at the right end. The shown headline moves to
+the next one on each host tick (no ticks in MANUAL mode), so the line changes only
+when the screen is redrawing anyway; there is no animation. Tapping it opens the
+`NEWS` panel. A CoinGecko status flag takes the line's place while that source has
+a problem. The ticker has no key-focus target; `NEWS` is the key route.
+
 ## Navigation
 
 `NEWS` is the fourth entry in the tab group of the existing key-focus order, so
@@ -29,15 +38,14 @@ semantic hit id. No other key behaviour changes.
 
 ## Refresh
 
-Only the panel's visible content is fetched on an automatic tick: the selected
-chart source for `1H` / `1D` / `1Y`, or the news source for `NEWS`. They are
-never fetched together, so request volume stays at the level set by the
-all-sources auto-refresh design.
+The news source is fetched on every automatic tick, because the ticker shows it
+whichever panel is selected. The chart source is fetched only while a chart
+timeframe is selected, so a hidden chart costs nothing. This adds one request to
+each tick over the all-sources auto-refresh design.
 
 - Selecting `NEWS` fetches immediately when there is no news yet, the last
   fetch failed, or the data is older than 30 minutes.
-- The manual `REFRESH` action forces every active source, which includes the
-  news source while `NEWS` is selected.
+- The manual `REFRESH` action forces every active source, which includes news.
 - Failures use the existing per-source backoff and keep the last good headlines
   with the existing `(cached)` flag.
 - The footer's `Refreshed at` still shows the global-stats time.
@@ -77,7 +85,9 @@ Extend the unit and fake-host tests to cover:
 - `news.lua` parsing: CDATA, entities, typographic punctuation, a missing or
   malformed item, and the channel title being skipped.
 - `NEWS` tab: it appears, persists, and the chart is not fetched while it is
-  selected (and the news is not fetched while a chart is selected).
+  selected; news is fetched on every tick.
+- Ticker: shows the current headline with `n/total`, advances on each tick, and
+  opens `NEWS` when tapped.
 - Immediate fetch on selection when stale, and failure keeping cached headlines
   with backoff.
 - Key navigation reaches the `NEWS` tab.
