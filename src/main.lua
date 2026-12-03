@@ -18,6 +18,7 @@
 --   xmr     CoinGecko /coins/markets    XMR price + 24 h sparkline (when XMR is watched)
 --   global  CoinGecko /global           market cap, volume, BTC dominance
 --   fng     Alternative.me              Fear & Greed
+--   news    CoinDesk RSS                top headlines; replaces the chart while the NEWS tab is selected
 -- All active sources follow the user's auto-refresh interval; failures use backoff.
 --
 -- Each source is independent: a failure marks only its own block "cached" /
@@ -29,6 +30,7 @@
 local Api = require("api")
 local Market = require("market")
 local Indicators = require("indicators")
+local News = require("news")
 local Storage = require("storage")
 local Renderer = require("renderer")
 
@@ -40,6 +42,9 @@ local REFRESH_OPTIONS = {
   {sec = 300, label = "AUTO 5 MIN"},
 }
 local DEFAULT_REFRESH_SEC = 60
+
+-- News is fetched again on selection when older than this (charts too).
+local NEWS_STALE_SEC = 1800
 
 -- Ignore a forced refresh of a source that was fetched less than this long ago.
 local MANUAL_MIN_GAP_SEC = 10
@@ -68,13 +73,14 @@ local state = {
   global_stats = {},    -- {market_cap, volume, btc_dominance}
   sentiment = {},       -- {value, label}
   trend = {},           -- [symbol] = hourly closes, oldest first (Binance symbols)
+  news = {},            -- {{title, epoch}, ...} newest first
   chart = {},           -- [timeframe] = BTC candles {open, high, low, close, volume}
-  src = {market = new_source(), trend = new_source(), xmr = new_source(), global = new_source(), fng = new_source()},
+  src = {market = new_source(), trend = new_source(), xmr = new_source(), global = new_source(), fng = new_source(), news = new_source()},
   status = nil,         -- last unexpected error (startup / tick / input), shown at the bottom
 }
 
 -- User choices, persisted by storage.lua: auto-refresh interval and chart timeframe.
-local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
+local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT", show_news = false,
   assets = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"}}
 local selecting, asset_page, pending_assets = nil, 1, {}
 -- Keyboard focus is transient: dashboard targets use their semantic hit id and
@@ -195,6 +201,17 @@ local SOURCES = {
   },
 }
 
+SOURCES.news = {
+  fetch = function(done) Api.fetch_news(C, done) end,
+  apply = function(body)
+    local items = News.parse_rss(body, News.COUNT)
+    if not items then return false, "no headlines" end
+    state.news = items
+    return true
+  end,
+  fail = "News unavailable: ",
+}
+
 -- A separate source per asset and timeframe keeps requests and caches isolated.
 for _, asset in ipairs(Market.CHOICES) do
  for _, tf in ipairs(Market.TIMEFRAMES) do
@@ -258,7 +275,8 @@ end
 -- Sources the scheduler runs, prices first so they are the first thing on screen.
 -- Of the chart sources only the selected timeframe is active.
 local function active_sources()
-  local sources = {"market", "trend", chart_key(prefs.chart_asset, prefs.chart_tf)}
+  -- The panel below the watchlist shows the chart or the news; only the visible one runs.
+  local sources = {"market", "trend", prefs.show_news and "news" or chart_key(prefs.chart_asset, prefs.chart_tf)}
   for _, symbol in ipairs(prefs.assets) do
     if symbol == Market.XMR_SYMBOL then sources[#sources + 1] = "xmr"; break end
   end
@@ -317,6 +335,7 @@ end
 -- Footer tabs: show another chart timeframe, fetching it when it is missing or stale.
 local function select_timeframe(tf)
   prefs.chart_tf = tf
+  prefs.show_news = false
   Storage.save_prefs(C, prefs)
   local name = chart_key(prefs.chart_asset, tf)
   local s, now = state.src[name], now_sec()
@@ -325,11 +344,22 @@ local function select_timeframe(tf)
   end
 end
 
+-- Footer tab: replace the chart with the headlines, fetching them when missing or stale.
+local function select_news()
+  prefs.show_news = true
+  Storage.save_prefs(C, prefs)
+  local s, now = state.src.news, now_sec()
+  if s.last_ok == 0 or s.fails > 0 or #state.news == 0 or (now > 0 and now - s.last_ok >= NEWS_STALE_SEC) then
+    fetch("news")
+  end
+end
+
 local function dashboard_targets()
   local targets = {}
   for i = 1, #prefs.assets do targets[#targets + 1] = "asset:" .. i end
-  targets[#targets + 1] = "chart_asset"
+  if not prefs.show_news then targets[#targets + 1] = "chart_asset" end
   for _, tf in ipairs(Market.TIMEFRAMES) do targets[#targets + 1] = "tf:" .. tf end
+  targets[#targets + 1] = "news"
   targets[#targets + 1] = "interval"
   targets[#targets + 1] = "refresh"
   return targets
@@ -420,6 +450,7 @@ local function activate_target(hit)
     local tf = hit:match("^tf:(%w+)$")
     local row = hit:match("^asset:(%d+)$")
     if tf then select_timeframe(tf)
+    elseif hit == "news" then select_news()
     elseif row then open_picker(tonumber(row))
     elseif hit == "chart_asset" then open_picker("chart") end
   end
@@ -432,6 +463,17 @@ local function first_error()
   end
 end
 
+-- Local time zone offset in seconds, from the device clock; 0 when unavailable.
+local function news_offset()
+  local ok, t = pcall(function() return C.clock:now() end)
+  if not ok or type(t) ~= "table" or not tonumber(t.epoch_sec) then return 0 end
+  local local_min = (tonumber(t.hour) or 0) * 60 + (tonumber(t.minute) or 0)
+  local utc_min = math.floor(t.epoch_sec / 60) % 1440
+  local diff = (local_min - utc_min) % 1440
+  if diff > 720 then diff = diff - 1440 end
+  return diff * 60
+end
+
 -- Freshness flag per block, for the renderer.
 local function build_view()
   local src = state.src
@@ -442,6 +484,8 @@ local function build_view()
     error = state.status or first_error(),
     clock = clock_text(),
     chart_tf = prefs.chart_tf,
+    show_news = prefs.show_news,
+    news_offset = news_offset(),
     chart_asset = Market.asset(prefs.chart_asset),
     chart_key = chart_key(prefs.chart_asset, prefs.chart_tf),
     assets = selected_assets(),
@@ -450,6 +494,7 @@ local function build_view()
     focus = focus,
     picker_focus = picker_focus,
     flags = {
+      news = Api.health(src.news, #state.news > 0),
       chart = Api.health(src[chart_key(prefs.chart_asset, prefs.chart_tf)], state.chart[chart_key(prefs.chart_asset, prefs.chart_tf)] ~= nil),
       market = Api.health(src.market, state.market.BTCUSDT ~= nil),
       trend = Api.health(src.trend, state.trend.BTCUSDT ~= nil),
@@ -472,6 +517,7 @@ function on_load(c)
         if Market.asset(saved.assets[i]) then prefs.assets[i] = saved.assets[i] end
       end
     end
+    prefs.show_news = saved.show_news == true
     if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
     for _, tf in ipairs(Market.TIMEFRAMES) do
       if saved.chart_tf == tf then prefs.chart_tf = tf end
@@ -526,7 +572,7 @@ function on_input(c, ev)
         end
         return
       end
-      activate_target(Renderer.hit_test(x, y))
+      activate_target(Renderer.hit_test(x, y, prefs.show_news))
     elseif ev.type == "key" then
       local key = ev.key
       if ev.phase == "repeat" then return end

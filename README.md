@@ -19,6 +19,7 @@ An e-ink cryptocurrency dashboard for the Xteink X4 Pro running XTOS Licorice. I
 - **Fear & Greed:** the latest index value and classification.
 - **BTC range:** the 24-hour high and low, with a marker at the current price.
 - **Selectable chart:** tap its asset name to open the same asset picker used by the watchlist. The selection is saved independently. Tap 1H, 1D, or 1Y to change the interval; chart data is cached separately per asset and interval. The 1H and 1D views show the most recent 48 hourly or daily candles. The 1Y view fetches 365 daily candles and groups them in batches of up to seven; its boundaries follow daily candles rather than an exact rolling calendar year. Volume bars are hollow for rising or unchanged candles and filled for falling candles.
+- **News:** the fourth chart tab, NEWS, replaces the chart with the three latest [CoinDesk](https://www.coindesk.com/) headlines and their local publication times. Only the visible panel (chart or headlines) is fetched. The tab is remembered across restarts, and the chart asset selector is hidden while it is shown. The roughly 31 KB feed has been checked in the simulator only, not yet on a device.
 - **Refresh and cache:** choose manual, one-minute, or five-minute refresh intervals for all active data using the bottom-left button; tap REFRESH or press OK when no key target is focused to request a refresh. Data and preferences are stored locally so the last available data can be shown at startup.
 - **Side-key navigation:** press Up/Down to focus the dashboard's tappable controls and OK to activate one. In an asset picker, Up/Down moves through assets. Quickly pressing the same direction twice or pressing past the first or last row changes page when available. OK selects the focused asset.
 
@@ -34,6 +35,7 @@ The dotted line in each watchlist trend marks the current price. The header cloc
 | XMR price and trend, when selected | CoinGecko markets | Selected interval |
 | Global market cap, volume, and BTC dominance | CoinGecko global | Selected interval |
 | Fear & Greed Index | Alternative.me | Selected interval |
+| Top three headlines, while the NEWS tab is shown | CoinDesk RSS | Selected interval, while the NEWS tab is shown |
 
 All active sources refresh on each selected auto-refresh tick; in manual mode, automatic ticks are disabled. Each tick fans out to multiple serialized HTTP requests, including one trend request per watchlist symbol. When a request fails, the app retains available cached data and retries with exponential backoff, starting at one minute and capped at 15 minutes. Manual refresh bypasses normal intervals and backoff, subject to a 10-second per-source minimum. Binance USDT prices are used as an approximation of USD. XMR watchlist data comes from CoinGecko while its chart uses Kraken XMR/USD, so prices may differ.
 
@@ -94,10 +96,11 @@ python3 bundle.py
 lua tests/test_api.lua
 lua tests/test_market.lua
 lua tests/test_indicators.lua
+lua tests/test_news.lua
 lua tests/test_app.lua
 ```
 
-`src/main.lua` handles state, scheduling, and device hooks; `api.lua` serializes HTTP requests; `market.lua` parses market data and defines the asset list; `indicators.lua` performs display calculations; `storage.lua` handles cache and preferences; and `renderer.lua` draws the interface and handles hit testing. `tests/test_app.lua` exercises the bundled app with a fake device.
+`src/main.lua` handles state, scheduling, and device hooks; `api.lua` serializes HTTP requests; `market.lua` parses market data and defines the asset list; `indicators.lua` performs display calculations; `news.lua` parses RSS headlines; `storage.lua` handles cache and preferences; and `renderer.lua` draws the interface and handles hit testing. `tests/test_app.lua` exercises the bundled app with a fake device.
 
 The host permits only one HTTP request at a time, so network calls must go through the queue in `api.lua`. The host also has a drawing-command limit; keep new graphics economical. The upstream packer may include files such as tests and documentation in the package, so inspect its output if package size matters.
 
@@ -109,7 +112,7 @@ Issues and pull requests are welcome. To propose a change:
 
 1. Fork the repository on GitHub and clone your fork.
 2. Create a branch for your change and edit the files in `src/` rather than `index.lua`.
-3. Run `python3 bundle.py` and the four Lua tests listed above. Include the regenerated `index.lua` when source changes affect it.
+3. Run `python3 bundle.py` and the Lua tests listed above. Include the regenerated `index.lua` when source changes affect it.
 4. Push your branch to your fork and open a pull request against this repository. Describe the change and how you tested it; include a screenshot for visible UI changes when possible.
 
 You can also fork and modify InkCrypto for your own use without opening a pull request. If you find it useful, a GitHub star is appreciated.

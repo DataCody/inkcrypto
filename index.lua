@@ -32,6 +32,7 @@ local COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
 local COINGECKO_XMR_URL = "https://api.coingecko.com/api/v3/coins/markets"
   .. "?vs_currency=usd&ids=monero&price_change_percentage=24h&sparkline=true"
 local FNG_URL = "https://api.alternative.me/fng/?limit=1"
+local NEWS_URL = "https://www.coindesk.com/arc/outboundfeeds/rss/"
 
 -- Percent-encode everything except unreserved URL characters.
 local function url_encode(s)
@@ -91,6 +92,7 @@ local function run(C, job)
         end
         local code = tonumber(resp.status or resp.code)
         if code and (code < 200 or code >= 300) then return nil, "HTTP " .. tostring(code) end
+        if job.text then return resp.body, nil, resp.body end
         local decoded = C.json:decode(resp.body)
         if type(decoded) ~= "table" then return nil, "invalid JSON" end
         return decoded, nil, resp.body
@@ -115,15 +117,16 @@ start_next = function(C)
   run(C, table.remove(queue, 1))
 end
 
--- GET `url` and decode the body as JSON, queued behind any request in flight.
+-- GET `url` and decode the body as JSON (or, with `text`, hand it back undecoded),
+-- queued behind any request in flight.
 -- Calls done(decoded, nil, raw_body) on success or done(nil, reason) on failure,
 -- then asks the host to redraw. Never raises.
-function M.request_json(C, url, headers, done)
+function M.request_json(C, url, headers, done, text)
   if not C or not C.net then
     done(nil, "network API unavailable")
     return
   end
-  queue[#queue + 1] = {url = url, headers = headers or {["User-Agent"] = USER_AGENT}, done = done}
+  queue[#queue + 1] = {url = url, headers = headers or {["User-Agent"] = USER_AGENT}, done = done, text = text}
   start_next(C)
 end
 
@@ -177,6 +180,11 @@ end
 -- Alternative.me Fear & Greed index (latest reading only).
 function M.fetch_fng(C, done)
   M.request_json(C, FNG_URL, {["User-Agent"] = USER_AGENT}, done)
+end
+
+-- Headlines feed as raw RSS text (not JSON): done(body) or done(nil, reason).
+function M.fetch_news(C, done)
+  M.request_json(C, NEWS_URL, {["User-Agent"] = USER_AGENT}, done, true)
 end
 
 -- Seconds to wait before retrying a source after `fails` consecutive failures:
@@ -534,6 +542,109 @@ end
 return M
 end
 
+__mods['news'] = function()
+-- news.lua
+-- Headlines from an RSS feed (CoinDesk): parsing, ASCII clean-up and time formatting.
+-- Pure functions, no host access.
+
+local M = {}
+
+M.COUNT = 3
+
+local MONTHS = {Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6, Jul = 7, Aug = 8, Sep = 9, Oct = 10, Nov = 11, Dec = 12}
+
+-- The device font has no typographic punctuation, so it is mapped to ASCII.
+local PUNCT_CODES = {
+  [160] = " ", [8211] = "-", [8212] = "-", [8216] = "'", [8217] = "'", [8220] = '"', [8221] = '"', [8230] = "...",
+}
+local NAMED = {amp = "&", lt = "<", gt = ">", quot = '"', apos = "'", nbsp = " "}
+
+-- Days since 1970-01-01 of a proleptic Gregorian date.
+local function days_from_civil(y, m, d)
+  if m <= 2 then y = y - 1 end
+  local era = math.floor(y / 400)
+  local yoe = y - era * 400
+  local mp = (m + 9) % 12
+  local doy = math.floor((153 * mp + 2) / 5) + d - 1
+  local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+  return era * 146097 + doe - 719468
+end
+
+-- Inverse of days_from_civil: year, month, day.
+local function civil_from_days(z)
+  z = z + 719468
+  local era = math.floor(z / 146097)
+  local doe = z - era * 146097
+  local yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
+  local y = yoe + era * 400
+  local doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100))
+  local mp = math.floor((5 * doy + 2) / 153)
+  local d = doy - math.floor((153 * mp + 2) / 5) + 1
+  local m = mp < 10 and mp + 3 or mp - 9
+  if m <= 2 then y = y + 1 end
+  return y, m, d
+end
+
+-- "Thu, 03 Dec 2026 12:10:56 +0000" -> epoch seconds; nil when it does not parse.
+function M.parse_date(s)
+  if type(s) ~= "string" then return nil end
+  local d, mon, y, hh, mm, ss, sign, oh, om =
+    s:match("(%d+)%s+(%a+)%s+(%d+)%s+(%d+):(%d+):?(%d*)%s*([%+%-]?)(%d?%d?)(%d?%d?)")
+  local month = MONTHS[mon or ""]
+  if not month then return nil end
+  local epoch = days_from_civil(tonumber(y), month, tonumber(d)) * 86400
+    + tonumber(hh) * 3600 + tonumber(mm) * 60 + (tonumber(ss) or 0)
+  local offset = (tonumber(oh) or 0) * 3600 + (tonumber(om) or 0) * 60
+  if sign == "-" then epoch = epoch + offset elseif sign == "+" then epoch = epoch - offset end
+  return epoch
+end
+
+-- "MM-DD HH:MM" of `epoch` shifted by `offset_sec` from UTC.
+function M.format_time(epoch, offset_sec)
+  local t = math.floor(tonumber(epoch) + (tonumber(offset_sec) or 0))
+  local days = math.floor(t / 86400)
+  local rest = t - days * 86400
+  local _, m, d = civil_from_days(days)
+  return string.format("%02d-%02d %02d:%02d", m, d, math.floor(rest / 3600), math.floor(rest % 3600 / 60))
+end
+
+-- Decode entities and reduce everything outside ASCII to a printable equivalent.
+function M.clean(s)
+  s = s:gsub("^%s*<!%[CDATA%[(.-)%]%]>%s*$", "%1")
+  s = s:gsub("&#[xX](%x+);", function(h) local c = tonumber(h, 16); return PUNCT_CODES[c] or (c < 128 and string.char(c) or "?") end)
+  s = s:gsub("&#(%d+);", function(n) local c = tonumber(n); return PUNCT_CODES[c] or (c < 128 and string.char(c) or "?") end)
+  s = s:gsub("&(%a+);", function(name) return NAMED[name] end)
+  s = s:gsub("\226\128([\147\148\152\153\156\157\166])", function(b)
+    return PUNCT_CODES[({["\147"] = 8211, ["\148"] = 8212, ["\152"] = 8216, ["\153"] = 8217, ["\156"] = 8220, ["\157"] = 8221, ["\166"] = 8230})[b]]
+  end)
+  s = s:gsub("\194\160", " ")
+  s = s:gsub("[\194-\244][\128-\191]*", "?")
+  s = s:gsub("%s+", " ")
+  return (s:gsub("^ ", ""):gsub(" $", ""))
+end
+
+-- First `count` items of an RSS document as {{title = "...", epoch = n or nil}, ...};
+-- nil when none could be read. The channel's own <title> is outside any <item>.
+function M.parse_rss(body, count)
+  if type(body) ~= "string" then return nil end
+  local items = {}
+  for item in body:gmatch("<item[%s>](.-)</item>") do
+    local title = item:match("<title>(.-)</title>")
+    if title then
+      title = M.clean(title)
+      if title ~= "" then
+        items[#items + 1] = {title = title, epoch = M.parse_date(item:match("<pubDate>(.-)</pubDate>"))}
+      end
+    end
+    if #items >= (count or M.COUNT) then break end
+  end
+  if #items == 0 then return nil end
+  return items
+end
+
+return M
+end
+
 __mods['renderer'] = function()
 -- renderer.lua
 -- Drawing for the 480x800 e-ink screen. Reads the app state, never mutates it.
@@ -545,7 +656,8 @@ __mods['renderer'] = function()
 --   y=140  MARKET WATCH: column heads, then symbol, price, 24 h change, 24 h trend line
 --          (dashed = current price)
 --   y=346  FEAR & GREED gauge (left) and BTC 24H RANGE (right)
---   y=510  BTC PRICE CHART: candles with volume bars along the bottom, tabs 1H / 4H / 1D
+--   y=510  BTC PRICE CHART: candles with volume bars along the bottom, tabs 1H / 1D / 1Y / NEWS;
+--          NEWS swaps the chart for the three latest headlines
 --   y=724  footer: Global update date + time (an error replaces it), two framed buttons
 --
 -- Every block names its data source. A block whose source is stale or failing gets
@@ -560,11 +672,14 @@ __mods['renderer'] = function()
 --                 (Binance), xmr, global (CoinGecko), fng (Alternative.me)
 --   refresh_label text of the interval button
 --   chart_tf      selected chart timeframe, one of market.TIMEFRAMES
+--   show_news     true when the headlines replace the chart (flags.news is their freshness)
+--   news_offset   local time zone offset in seconds, for the headline times
 --   error         message for the bottom line, or nil
 --   clock         "HH:MM" or nil
 
 local Market = require("market")
 local Indicators = require("indicators")
+local News = require("news")
 
 local M = {}
 
@@ -578,21 +693,36 @@ local LEFT, RIGHT = 18, 462
 -- on the chart title row.
 local BUTTON_MIN_Y = 745
 local REFRESH_MIN_X = 240
-local TAB_Y, TAB_H, TAB_W, TAB_GAP = 514, 28, 44, 4
-local TABS_X = RIGHT - (#Market.TIMEFRAMES * TAB_W + (#Market.TIMEFRAMES - 1) * TAB_GAP)
+local TAB_Y, TAB_H, TAB_W, TAB_GAP, NEWS_TAB_W = 514, 28, 44, 4, 66
 
--- What a pointer release at (x, y) hits: "refresh", "interval", "tf:<timeframe>" or nil.
-function M.hit_test(x, y)
-  if x >= 0 and x < 110 and y >= 510 and y <= 546 then return "chart_asset" end
+-- Tabs right-aligned on the title row: one per chart timeframe, then NEWS.
+local TABS = {}
+do
+  local x = RIGHT
+  for i = #Market.TIMEFRAMES + 1, 1, -1 do
+    local news = i > #Market.TIMEFRAMES
+    local w = news and NEWS_TAB_W or TAB_W
+    x = x - w
+    TABS[i] = {id = news and "news" or "tf:" .. Market.TIMEFRAMES[i], label = news and "NEWS" or string.upper(Market.TIMEFRAMES[i]), x = x, w = w}
+    x = x - TAB_GAP
+  end
+end
+
+-- What a pointer release at (x, y) hits: "refresh", "interval", "news", "tf:<timeframe>"
+-- or nil. `news_shown`: the chart is replaced by headlines, so its asset name is not a target.
+function M.hit_test(x, y, news_shown)
+  if not news_shown and x >= 0 and x < 110 and y >= 510 and y <= 546 then return "chart_asset" end
   if x >= 0 and x < 82 and y >= 198 and y < 342 then
     return "asset:" .. (math.floor((y - 198) / 36) + 1)
   end
   if y >= BUTTON_MIN_Y then
     return x >= REFRESH_MIN_X and "refresh" or "interval"
   end
-  if y >= TAB_Y - 4 and y <= TAB_Y + TAB_H + 4 and x >= TABS_X - TAB_GAP then
-    local i = math.floor((x - TABS_X) / (TAB_W + TAB_GAP)) + 1
-    return "tf:" .. Market.TIMEFRAMES[math.max(1, math.min(#Market.TIMEFRAMES, i))]
+  if y >= TAB_Y - 4 and y <= TAB_Y + TAB_H + 4 and x >= TABS[1].x - TAB_GAP then
+    for _, tab in ipairs(TABS) do
+      if x < tab.x + tab.w + TAB_GAP / 2 then return tab.id end
+    end
+    return TABS[#TABS].id
   end
   return nil
 end
@@ -903,25 +1033,71 @@ local function draw_candles(ui, candles)
   end
 end
 
+-- `active` is the id of the selected tab ("tf:1h", ..., "news").
 local function draw_tabs(ui, active)
-  for i, tf in ipairs(Market.TIMEFRAMES) do
-    local x = TABS_X + (i - 1) * (TAB_W + TAB_GAP)
-    ui.g:rect(x, TAB_Y, TAB_W, TAB_H)
+  for _, tab in ipairs(TABS) do
+    ui.g:rect(tab.x, TAB_Y, tab.w, TAB_H)
     -- Fill is solid black on this host, so the active tab gets a second frame instead.
-    if tf == active then ui.g:rect(x + 3, TAB_Y + 3, TAB_W - 6, TAB_H - 6) end
-    text_center(ui, x + TAB_W / 2, TAB_Y + 4, string.upper(tf), "small")
+    if tab.id == active then ui.g:rect(tab.x + 3, TAB_Y + 3, tab.w - 6, TAB_H - 6) end
+    text_center(ui, tab.x + tab.w / 2, TAB_Y + 4, tab.label, "small")
+  end
+end
+
+-- Headlines: `max_lines` lines of `s` wrapped to `width` px, the last one ending in "..." when cut.
+local function wrap_lines(ui, s, width, max_lines)
+  local lines, line = {}, ""
+  for word in s:gmatch("%S+") do
+    local trial = line == "" and word or (line .. " " .. word)
+    if line ~= "" and text_width(ui, trial, "small") > width then
+      lines[#lines + 1], line = line, word
+    else
+      line = trial
+    end
+  end
+  lines[#lines + 1] = line
+  if #lines > max_lines then
+    lines = {table.unpack(lines, 1, max_lines)}
+    local last = lines[max_lines]
+    while #last > 1 and text_width(ui, last .. "...", "small") > width do last = last:sub(1, -2) end
+    lines[max_lines] = last .. "..."
+  end
+  return lines
+end
+
+local NEWS_TOP, NEWS_ITEM_H, NEWS_LINE_H = 549, 56, 18
+
+local function draw_news(ui, state, view)
+  local items = state.news
+  if #items == 0 then
+    text_center(ui, (LEFT + RIGHT) / 2, 620, view.flags.news == "loading" and "Loading headlines..." or "No headlines", "small")
+    return
+  end
+  for i, item in ipairs(items) do
+    local y = NEWS_TOP + (i - 1) * NEWS_ITEM_H
+    if i > 1 then rule(ui, y - 1) end
+    if item.epoch then text(ui, LEFT, y, News.format_time(item.epoch, view.news_offset), "small") end
+    for n, line in ipairs(wrap_lines(ui, item.title, RIGHT - LEFT, 2)) do
+      text(ui, LEFT, y + n * NEWS_LINE_H, line, "small")
+    end
   end
 end
 
 local function draw_chart(ui, state, view)
   rule(ui, 510)
-  -- text(ui, LEFT, TAB_Y, "BTC PRICE CHART", "medium")
-  text(ui, LEFT, TAB_Y, view.chart_asset.name, "medium")
-  local title_width = text_width(ui, view.chart_asset.name, "medium")
-  select_mark(ui, LEFT + title_width + 4, TAB_Y + 8)
+  local title = view.show_news and "HEADLINES" or view.chart_asset.name
+  text(ui, LEFT, TAB_Y, title, "medium")
+  local title_width = text_width(ui, title, "medium")
+  if not view.show_news then select_mark(ui, LEFT + title_width + 4, TAB_Y + 8) end
   -- Only a problem is worth a word here.
-  if view.flags.chart then text(ui, math.max(80, LEFT + title_width + 16), TAB_Y + 4, "(" .. view.flags.chart .. ")", "small") end
-  draw_tabs(ui, view.chart_tf)
+  local flag = view.show_news and view.flags.news or view.flags.chart
+  if flag and not (view.show_news and flag == "loading") then
+    text(ui, math.max(80, LEFT + title_width + 16), TAB_Y + 4, "(" .. flag .. ")", "small")
+  end
+  draw_tabs(ui, view.show_news and "news" or ("tf:" .. view.chart_tf))
+  if view.show_news then
+    draw_news(ui, state, view)
+    return
+  end
   ui.g:rect(PLOT_X0, PLOT_TOP, RIGHT - PLOT_X0, PLOT_BOTTOM - PLOT_TOP)
   local candles = state.chart[view.chart_key]
   if candles and #candles >= 2 then
@@ -973,18 +1149,16 @@ local function draw_focus(ui, view)
   local hit = view.focus
   if not hit then return end
   local row = hit:match("^asset:(%d+)$")
-  local tf = hit:match("^tf:(%w+)$")
+  for _, tab in ipairs(TABS) do
+    if tab.id == hit then
+      focus_frame(ui, tab.x - 2, TAB_Y - 2, tab.w + 4, TAB_H + 4)
+      return
+    end
+  end
   if row then
     focus_frame(ui, LEFT, WATCH_TOP + (tonumber(row) - 1) * WATCH_ROW, 64, 30)
   elseif hit == "chart_asset" then
     focus_frame(ui, LEFT - 2, TAB_Y - 2, 114, TAB_H + 4)
-  elseif tf then
-    for i, value in ipairs(Market.TIMEFRAMES) do
-      if value == tf then
-        focus_frame(ui, TABS_X + (i - 1) * (TAB_W + TAB_GAP) - 2, TAB_Y - 2, TAB_W + 4, TAB_H + 4)
-        break
-      end
-    end
   elseif hit == "interval" then
     focus_frame(ui, LEFT - 2, BUTTON_Y - 2, LEFT_BUTTON_W + 4, BUTTON_H + 4)
   elseif hit == "refresh" then
@@ -1066,7 +1240,7 @@ local SETTINGS_FILE = "settings.txt"
 local PREFS_FILE = "prefs.json"
 
 -- Data tables of the app state that are persisted as-is.
-local CACHED_TABLES = {"market", "global_stats", "sentiment", "trend", "chart"}
+local CACHED_TABLES = {"market", "global_stats", "sentiment", "trend", "chart", "news"}
 
 -- Restore the cache into `state` (mutates it). Leaves `state` untouched on any error.
 -- Per-source freshness (`state.src[name].last_ok` epoch seconds, `.stamp` "HH:MM")
@@ -1142,6 +1316,7 @@ end
 --   xmr     CoinGecko /coins/markets    XMR price + 24 h sparkline (when XMR is watched)
 --   global  CoinGecko /global           market cap, volume, BTC dominance
 --   fng     Alternative.me              Fear & Greed
+--   news    CoinDesk RSS                top headlines; replaces the chart while the NEWS tab is selected
 -- All active sources follow the user's auto-refresh interval; failures use backoff.
 --
 -- Each source is independent: a failure marks only its own block "cached" /
@@ -1153,6 +1328,7 @@ end
 local Api = require("api")
 local Market = require("market")
 local Indicators = require("indicators")
+local News = require("news")
 local Storage = require("storage")
 local Renderer = require("renderer")
 
@@ -1164,6 +1340,9 @@ local REFRESH_OPTIONS = {
   {sec = 300, label = "AUTO 5 MIN"},
 }
 local DEFAULT_REFRESH_SEC = 60
+
+-- News is fetched again on selection when older than this (charts too).
+local NEWS_STALE_SEC = 1800
 
 -- Ignore a forced refresh of a source that was fetched less than this long ago.
 local MANUAL_MIN_GAP_SEC = 10
@@ -1192,13 +1371,14 @@ local state = {
   global_stats = {},    -- {market_cap, volume, btc_dominance}
   sentiment = {},       -- {value, label}
   trend = {},           -- [symbol] = hourly closes, oldest first (Binance symbols)
+  news = {},            -- {{title, epoch}, ...} newest first
   chart = {},           -- [timeframe] = BTC candles {open, high, low, close, volume}
-  src = {market = new_source(), trend = new_source(), xmr = new_source(), global = new_source(), fng = new_source()},
+  src = {market = new_source(), trend = new_source(), xmr = new_source(), global = new_source(), fng = new_source(), news = new_source()},
   status = nil,         -- last unexpected error (startup / tick / input), shown at the bottom
 }
 
 -- User choices, persisted by storage.lua: auto-refresh interval and chart timeframe.
-local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
+local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT", show_news = false,
   assets = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"}}
 local selecting, asset_page, pending_assets = nil, 1, {}
 -- Keyboard focus is transient: dashboard targets use their semantic hit id and
@@ -1319,6 +1499,17 @@ local SOURCES = {
   },
 }
 
+SOURCES.news = {
+  fetch = function(done) Api.fetch_news(C, done) end,
+  apply = function(body)
+    local items = News.parse_rss(body, News.COUNT)
+    if not items then return false, "no headlines" end
+    state.news = items
+    return true
+  end,
+  fail = "News unavailable: ",
+}
+
 -- A separate source per asset and timeframe keeps requests and caches isolated.
 for _, asset in ipairs(Market.CHOICES) do
  for _, tf in ipairs(Market.TIMEFRAMES) do
@@ -1382,7 +1573,8 @@ end
 -- Sources the scheduler runs, prices first so they are the first thing on screen.
 -- Of the chart sources only the selected timeframe is active.
 local function active_sources()
-  local sources = {"market", "trend", chart_key(prefs.chart_asset, prefs.chart_tf)}
+  -- The panel below the watchlist shows the chart or the news; only the visible one runs.
+  local sources = {"market", "trend", prefs.show_news and "news" or chart_key(prefs.chart_asset, prefs.chart_tf)}
   for _, symbol in ipairs(prefs.assets) do
     if symbol == Market.XMR_SYMBOL then sources[#sources + 1] = "xmr"; break end
   end
@@ -1441,6 +1633,7 @@ end
 -- Footer tabs: show another chart timeframe, fetching it when it is missing or stale.
 local function select_timeframe(tf)
   prefs.chart_tf = tf
+  prefs.show_news = false
   Storage.save_prefs(C, prefs)
   local name = chart_key(prefs.chart_asset, tf)
   local s, now = state.src[name], now_sec()
@@ -1449,11 +1642,22 @@ local function select_timeframe(tf)
   end
 end
 
+-- Footer tab: replace the chart with the headlines, fetching them when missing or stale.
+local function select_news()
+  prefs.show_news = true
+  Storage.save_prefs(C, prefs)
+  local s, now = state.src.news, now_sec()
+  if s.last_ok == 0 or s.fails > 0 or #state.news == 0 or (now > 0 and now - s.last_ok >= NEWS_STALE_SEC) then
+    fetch("news")
+  end
+end
+
 local function dashboard_targets()
   local targets = {}
   for i = 1, #prefs.assets do targets[#targets + 1] = "asset:" .. i end
-  targets[#targets + 1] = "chart_asset"
+  if not prefs.show_news then targets[#targets + 1] = "chart_asset" end
   for _, tf in ipairs(Market.TIMEFRAMES) do targets[#targets + 1] = "tf:" .. tf end
+  targets[#targets + 1] = "news"
   targets[#targets + 1] = "interval"
   targets[#targets + 1] = "refresh"
   return targets
@@ -1544,6 +1748,7 @@ local function activate_target(hit)
     local tf = hit:match("^tf:(%w+)$")
     local row = hit:match("^asset:(%d+)$")
     if tf then select_timeframe(tf)
+    elseif hit == "news" then select_news()
     elseif row then open_picker(tonumber(row))
     elseif hit == "chart_asset" then open_picker("chart") end
   end
@@ -1556,6 +1761,17 @@ local function first_error()
   end
 end
 
+-- Local time zone offset in seconds, from the device clock; 0 when unavailable.
+local function news_offset()
+  local ok, t = pcall(function() return C.clock:now() end)
+  if not ok or type(t) ~= "table" or not tonumber(t.epoch_sec) then return 0 end
+  local local_min = (tonumber(t.hour) or 0) * 60 + (tonumber(t.minute) or 0)
+  local utc_min = math.floor(t.epoch_sec / 60) % 1440
+  local diff = (local_min - utc_min) % 1440
+  if diff > 720 then diff = diff - 1440 end
+  return diff * 60
+end
+
 -- Freshness flag per block, for the renderer.
 local function build_view()
   local src = state.src
@@ -1566,6 +1782,8 @@ local function build_view()
     error = state.status or first_error(),
     clock = clock_text(),
     chart_tf = prefs.chart_tf,
+    show_news = prefs.show_news,
+    news_offset = news_offset(),
     chart_asset = Market.asset(prefs.chart_asset),
     chart_key = chart_key(prefs.chart_asset, prefs.chart_tf),
     assets = selected_assets(),
@@ -1574,6 +1792,7 @@ local function build_view()
     focus = focus,
     picker_focus = picker_focus,
     flags = {
+      news = Api.health(src.news, #state.news > 0),
       chart = Api.health(src[chart_key(prefs.chart_asset, prefs.chart_tf)], state.chart[chart_key(prefs.chart_asset, prefs.chart_tf)] ~= nil),
       market = Api.health(src.market, state.market.BTCUSDT ~= nil),
       trend = Api.health(src.trend, state.trend.BTCUSDT ~= nil),
@@ -1596,6 +1815,7 @@ function on_load(c)
         if Market.asset(saved.assets[i]) then prefs.assets[i] = saved.assets[i] end
       end
     end
+    prefs.show_news = saved.show_news == true
     if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
     for _, tf in ipairs(Market.TIMEFRAMES) do
       if saved.chart_tf == tf then prefs.chart_tf = tf end
@@ -1650,7 +1870,7 @@ function on_input(c, ev)
         end
         return
       end
-      activate_target(Renderer.hit_test(x, y))
+      activate_target(Renderer.hit_test(x, y, prefs.show_news))
     elseif ev.type == "key" then
       local key = ev.key
       if ev.phase == "repeat" then return end

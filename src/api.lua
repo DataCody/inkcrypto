@@ -17,6 +17,7 @@ local COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
 local COINGECKO_XMR_URL = "https://api.coingecko.com/api/v3/coins/markets"
   .. "?vs_currency=usd&ids=monero&price_change_percentage=24h&sparkline=true"
 local FNG_URL = "https://api.alternative.me/fng/?limit=1"
+local NEWS_URL = "https://www.coindesk.com/arc/outboundfeeds/rss/"
 
 -- Percent-encode everything except unreserved URL characters.
 local function url_encode(s)
@@ -76,6 +77,7 @@ local function run(C, job)
         end
         local code = tonumber(resp.status or resp.code)
         if code and (code < 200 or code >= 300) then return nil, "HTTP " .. tostring(code) end
+        if job.text then return resp.body, nil, resp.body end
         local decoded = C.json:decode(resp.body)
         if type(decoded) ~= "table" then return nil, "invalid JSON" end
         return decoded, nil, resp.body
@@ -100,15 +102,16 @@ start_next = function(C)
   run(C, table.remove(queue, 1))
 end
 
--- GET `url` and decode the body as JSON, queued behind any request in flight.
+-- GET `url` and decode the body as JSON (or, with `text`, hand it back undecoded),
+-- queued behind any request in flight.
 -- Calls done(decoded, nil, raw_body) on success or done(nil, reason) on failure,
 -- then asks the host to redraw. Never raises.
-function M.request_json(C, url, headers, done)
+function M.request_json(C, url, headers, done, text)
   if not C or not C.net then
     done(nil, "network API unavailable")
     return
   end
-  queue[#queue + 1] = {url = url, headers = headers or {["User-Agent"] = USER_AGENT}, done = done}
+  queue[#queue + 1] = {url = url, headers = headers or {["User-Agent"] = USER_AGENT}, done = done, text = text}
   start_next(C)
 end
 
@@ -162,6 +165,11 @@ end
 -- Alternative.me Fear & Greed index (latest reading only).
 function M.fetch_fng(C, done)
   M.request_json(C, FNG_URL, {["User-Agent"] = USER_AGENT}, done)
+end
+
+-- Headlines feed as raw RSS text (not JSON): done(body) or done(nil, reason).
+function M.fetch_news(C, done)
+  M.request_json(C, NEWS_URL, {["User-Agent"] = USER_AGENT}, done, true)
 end
 
 -- Seconds to wait before retrying a source after `fails` consecutive failures:

@@ -24,6 +24,7 @@
 | XMR 价格与走势线（选中时，`sparkline_in_7d` 的最后 24 小时） | CoinGecko `/coins/markets` | 跟随所选间隔 |
 | 总市值、24h 成交额、BTC 占比 | CoinGecko `/global` | 跟随所选间隔 |
 | 恐惧与贪婪指数 | Alternative.me | 跟随所选间隔 |
+| 最新 3 条头条（选中 NEWS 标签时） | CoinDesk RSS | 选中 NEWS 标签时跟随所选间隔 |
 
 - **新鲜度**：底部 `Refreshed at` 显示全市场数据最近一次成功更新时间，并随所选自动刷新间隔更新；出现错误时会显示错误信息。
 - **失败隔离**：某个来源失败时保留它的最近缓存，只在对应区块标注 `(cached)`（有旧数据）或 `(unavailable)`（从未成功），其余区块不受影响；失败的来源按 1 → 2 → 4 … 分钟（上限 15 分钟）退避重试。
@@ -31,7 +32,7 @@
 - **侧键导航**：按上 / 下键可依次聚焦页面中的可点击控件，按 OK 等同点触。在币种选择页，上 / 下移动焦点。快速连按同一方向键两次，或在首行继续按上、末行继续按下，都可翻到相邻页。按 OK 选择当前币种。
 - 所有当前启用的数据源都跟随底部按钮选择的间隔刷新；选择手动模式后自动 tick 停止。单次 tick 会产生多个串行 HTTP 请求（包括每个自选币种各自的走势请求）。
 - 点击行情表中的币种名称可为该行选择资产，使用 PREV / NEXT 翻页；当前提供 40 个币种，默认 BTC / ETH / SOL / XRP，选择自动保存。列表以 CURRENT 标记当前行、以 ROW 1–4 标记其他行；选中其他行已有的币种会交换两行。点击图表名称也可选择币种，图表选择独立保存，缓存按币种和周期区分；BTC 区间始终显示 BTC。
-- 界面自上而下：页眉（logo、币对、最近一次重绘时间）→ 全市场三栏（市值 / 成交额 / BTC 占比）→ 行情表（ASSET / LAST PRICE / 24H / TREND 四列；走势线中的虚线为当前价）→ 左右并排的恐惧贪婪仪表盘与 BTC 24h 区间条 → 可选币种的 K 线图（蜡烛与成交量同在一个图框内，1H / 1D / 1Y 可点击切换；1Y 将最近 365 根日 K 线按每 7 根汇总）→ 底部更新时间与按钮。
+- 界面自上而下：页眉（logo、币对、最近一次重绘时间）→ 全市场三栏（市值 / 成交额 / BTC 占比）→ 行情表（ASSET / LAST PRICE / 24H / TREND 四列；走势线中的虚线为当前价）→ 左右并排的恐惧贪婪仪表盘与 BTC 24h 区间条 → 可选币种的 K 线图（蜡烛与成交量同在一个图框内，1H / 1D / 1Y / NEWS 可点击切换，NEWS 用最新 3 条 CoinDesk 头条替换图表；1Y 将最近 365 根日 K 线按每 7 根汇总）→ 底部更新时间与按钮。
 - 本地 JSON 缓存，启动即显示上次数据。
 - 页眉时间由设备时钟提供，显示最近一次重绘的时间，不会自己走；应用不显示时区。
 - 宿主每帧最多执行约 1024 条绘图命令，超出会被静默丢弃；新增图形时注意控制命令数量，用 `polyline` 合并。
@@ -50,12 +51,13 @@ inkcrypto/
 │   ├── api.lua          网络层：JSON GET（超时、HTTP 错误）、各数据源接口、退避、新鲜度标记
 │   ├── market.lua       资产列表、行情解析、价格 / 涨跌幅格式化
 │   ├── indicators.lua   全市场数据与恐惧贪婪指数解析、情绪标签、BTC 区间位置、大数格式化
+│   ├── news.lua         RSS 头条解析（CDATA、实体、转 ASCII）与本地时间格式化
 │   ├── storage.lua      缓存（market.json）、偏好（prefs.json）、CoinGecko key（settings.txt）
 │   └── renderer.lua     按来源分区绘制、新鲜度提示、底部按钮命中检测
 └── tests/               纯 Lua 单元测试
 ```
 
-模块依赖：`main` → `api` / `market` / `indicators` / `storage` / `renderer`；`renderer` → `market` / `indicators`。`market` 与 `indicators` 是不依赖设备 API 的纯模块，可直接用普通 Lua 测试。
+模块依赖：`main` → `api` / `market` / `indicators` / `news` / `storage` / `renderer`；`renderer` → `market` / `indicators` / `news`。`market` 与 `indicators` 是不依赖设备 API 的纯模块，可直接用普通 Lua 测试。
 
 设备端没有基于文件的 `require`，因此 **运行的是 `index.lua`**，它由 `bundle.py` 把 `src/` 内的模块打进一个文件。修改 `src/` 后必须重新生成：
 
@@ -79,6 +81,7 @@ python3 bundle.py
 lua tests/test_api.lua
 lua tests/test_market.lua
 lua tests/test_indicators.lua
+lua tests/test_news.lua
 lua tests/test_app.lua
 ```
 

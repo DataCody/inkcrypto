@@ -18,6 +18,7 @@ local BODIES = {
   {"markets", '{{current_price=150,price_change_percentage_24h=2}}'},
   {"global", '{data={total_market_cap={usd=2e12},total_volume={usd=1e11},market_cap_percentage={btc=50}}}'},
   {"alternative", '{data={{value="60",value_classification="Greed"}}}'},
+  {"coindesk", '<rss><channel><title>CoinDesk</title><item><title><![CDATA[Fed &amp; bitcoin: calm before the storm]]></title><pubDate>Thu, 03 Dec 2026 12:10:56 +0000</pubDate></item><item><title>Second headline</title></item></channel></rss>'},
   {"kraken", '{error={},result={XXMRZUSD={{1,"100","110","90","105","102","12",3},{2,"105","120","100","115","110","24",4}},last=2}}'},
 }
 local C = {
@@ -30,7 +31,7 @@ local C = {
     decode = function(_, s) if s == "PREFS" then return saved_prefs end; return load("return " .. s)() end,
     encode = function(_, t)
       if t.assets then
-        saved_prefs = {assets = {table.unpack(t.assets)}, refresh_sec = t.refresh_sec, chart_tf = t.chart_tf, chart_asset = t.chart_asset}
+        saved_prefs = {assets = {table.unpack(t.assets)}, refresh_sec = t.refresh_sec, chart_tf = t.chart_tf, chart_asset = t.chart_asset, show_news = t.show_news}
         return "PREFS"
       end
       return "{}"
@@ -123,16 +124,66 @@ eq(tick_ms, 60000, "back to 1 min")
 
 -- chart tabs fetch and cache the selected interval
 reset_hits()
-on_input(C, {type = "pointer", phase = "up", x = 390, y = 525})
+on_input(C, {type = "pointer", phase = "up", x = 320, y = 525})
 eq(hits.klines, 1, "1d candles fetched on first selection")
 assert(last_url:find("interval=1d", 1, true), "1d interval requested")
-on_input(C, {type = "pointer", phase = "up", x = 390, y = 525})
+on_input(C, {type = "pointer", phase = "up", x = 320, y = 525})
 eq(hits.klines, 1, "1d is fresh, no refetch")
-on_input(C, {type = "pointer", phase = "up", x = 440, y = 525})
+on_input(C, {type = "pointer", phase = "up", x = 370, y = 525})
 eq(hits.klines, 2, "1y candles fetched on first selection")
 assert(last_url:find("interval=1d", 1, true) and last_url:find("limit=365", 1, true), "1y requests 365 daily candles")
 on_draw(C, g)
 assert(not screen():find("candles", 1, true), "no chart caption")
+
+-- Side-key press helper used from here on.
+local function press(key, gap)
+  millis = millis + (gap or 600)
+  on_input(C, {type = "key", phase = "down", key = key})
+  on_input(C, {type = "key", phase = "up", key = key})
+end
+
+-- NEWS tab replaces the chart; only the visible panel is fetched and refreshed.
+reset_hits()
+on_input(C, {type = "pointer", phase = "up", x = 430, y = 525})
+eq(hits.coindesk, 1, "news fetched on first selection")
+eq(hits.klines, nil, "chart is not fetched while news is shown")
+eq(saved_prefs.show_news, true, "news selection saved")
+on_draw(C, g)
+assert(screen():find("HEADLINES", 1, true), "news title")
+assert(screen():find("Fed & bitcoin: calm before the storm", 1, true), "parsed headline drawn")
+assert(screen():find("Second headline", 1, true), "second headline drawn")
+on_input(C, {type = "pointer", phase = "up", x = 430, y = 525})
+eq(hits.coindesk, 1, "fresh news is not refetched on selection")
+reset_hits(); epoch = epoch + 60
+on_tick(C, 60000)
+eq(hits.coindesk, 1, "news follows the auto tick")
+eq(hits.klines, 4, "only the four trend requests run, no chart candles")
+on_input(C, {type = "pointer", phase = "up", x = 40, y = 525})
+on_draw(C, g)
+assert(not screen():find("SELECT CHART ASSET", 1, true), "chart asset is not selectable while news is shown")
+fail.coindesk = true
+reset_hits(); epoch = epoch + 60
+on_tick(C, 60000)
+on_draw(C, g)
+assert(screen():find("(cached)", 1, true), "news flagged cached")
+assert(screen():find("News unavailable: HTTP 500", 1, true), "news error on the bottom line")
+assert(screen():find("Second headline", 1, true), "last headlines kept")
+fail.coindesk = false
+reset_hits(); epoch = epoch + 20
+on_input(C, {type = "pointer", phase = "up", x = 400, y = 760})
+eq(hits.coindesk, 1, "manual refresh includes news")
+-- The key focus order skips the hidden chart selector: Up from the 1H tab reaches the last watchlist row.
+for _ = 1, 7 do press("up") end
+press("ok")
+on_draw(C, g)
+assert(screen():find("SELECT ASSET FOR ROW 4", 1, true), "focus skips the chart asset while news is shown")
+on_input(C, {type = "pointer", phase = "up", x = 240, y = 710})
+reset_hits()
+on_input(C, {type = "pointer", phase = "up", x = 320, y = 525})
+eq(saved_prefs.show_news, false, "chart tab leaves news")
+eq(hits.klines, nil, "1d chart is still fresh")
+on_draw(C, g)
+assert(not screen():find("HEADLINES", 1, true), "chart is back")
 
 -- Select DOGE for the fourth row and restore the persisted selection on restart.
 on_input(C, {type = "pointer", phase = "up", x = 45, y = 316})
@@ -155,7 +206,7 @@ on_input(C, {type = "pointer", phase = "up", x = 45, y = 100})
 eq(saved_prefs.assets[4], "TRXUSDT", "second page selection saved")
 
 -- Chart selection shares the picker but has independent preferences and sources.
-on_input(C, {type = "pointer", phase = "up", x = 340, y = 525})
+on_input(C, {type = "pointer", phase = "up", x = 270, y = 525})
 on_input(C, {type = "pointer", phase = "up", x = 40, y = 525})
 on_draw(C, g)
 assert(screen():find("SELECT CHART ASSET", 1, true), "chart picker opens")
@@ -170,12 +221,6 @@ on_draw(C, g)
 assert(not screen():find("No chart data", 1, true), "XMR chart restored")
 
 -- Side keys: without a focus, OK retains the existing global refresh action.
-local function press(key, gap)
-  millis = millis + (gap or 600)
-  on_input(C, {type = "key", phase = "down", key = key})
-  on_input(C, {type = "key", phase = "up", key = key})
-end
-
 reset_hits(); epoch = epoch + 20
 on_input(C, {type = "key", phase = "down", key = "ok"})
 eq(hits.binance, 1, "unfocused OK refreshes")
