@@ -1043,6 +1043,13 @@ local function draw_tabs(ui, active)
   end
 end
 
+-- `s` cut to fit `width` px, ending in "...".
+local function shorten(ui, s, width)
+  s = s:gsub("%.%.%.$", "")
+  while #s > 1 and text_width(ui, s .. "...", "small") > width do s = s:sub(1, -2) end
+  return s .. "..."
+end
+
 -- Headlines: `max_lines` lines of `s` wrapped to `width` px, the last one ending in "..." when cut.
 local function wrap_lines(ui, s, width, max_lines)
   local lines, line = {}, ""
@@ -1057,14 +1064,12 @@ local function wrap_lines(ui, s, width, max_lines)
   lines[#lines + 1] = line
   if #lines > max_lines then
     lines = {table.unpack(lines, 1, max_lines)}
-    local last = lines[max_lines]
-    while #last > 1 and text_width(ui, last .. "...", "small") > width do last = last:sub(1, -2) end
-    lines[max_lines] = last .. "..."
+    lines[max_lines] = shorten(ui, lines[max_lines], width)
   end
   return lines
 end
 
-local NEWS_TOP, NEWS_ITEM_H, NEWS_LINE_H = 549, 56, 18
+local NEWS_TOP, NEWS_ITEM_H, NEWS_LINE_H, NEWS_LINES = 549, 56, 18, 3
 
 local function draw_news(ui, state, view)
   local items = state.news
@@ -1075,10 +1080,26 @@ local function draw_news(ui, state, view)
   for i, item in ipairs(items) do
     local y = NEWS_TOP + (i - 1) * NEWS_ITEM_H
     if i > 1 then rule(ui, y - 1) end
-    if item.epoch then text(ui, LEFT, y, News.format_time(item.epoch, view.news_offset), "small") end
-    for n, line in ipairs(wrap_lines(ui, item.title, RIGHT - LEFT, 2)) do
-      text(ui, LEFT, y + n * NEWS_LINE_H, line, "small")
+    local lines = wrap_lines(ui, item.title, RIGHT - LEFT, NEWS_LINES)
+    -- The time sits at the right end of the last line; when that line has no room
+    -- for it, it takes a line of its own, or cuts the title short if none is left.
+    local stamp = item.epoch and News.format_time(item.epoch, view.news_offset)
+    local last = #lines
+    if stamp then
+      local room = RIGHT - LEFT - text_width(ui, stamp, "small") - 10
+      if text_width(ui, lines[last], "small") > room then
+        if last < NEWS_LINES then
+          last = last + 1
+          lines[last] = ""
+        else
+          lines[last] = shorten(ui, lines[last], room)
+        end
+      end
     end
+    for n, line in ipairs(lines) do
+      if line ~= "" then text(ui, LEFT, y + (n - 1) * NEWS_LINE_H, line, "small") end
+    end
+    if stamp then text_right(ui, RIGHT, y + (last - 1) * NEWS_LINE_H, stamp, "small") end
   end
 end
 
