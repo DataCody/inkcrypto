@@ -24,11 +24,29 @@ The selected tab is saved in preferences and restored at startup. Existing
 ## Headline ticker
 
 One line under the market-cap strip (y=114 to 139) shows one headline after a
-small loudspeaker mark drawn with lines, cut to fit with `...`, and its position `n/3` at the right end. The shown headline moves to
-the next one on each host tick (no ticks in MANUAL mode), so the line changes only
-when the screen is redrawing anyway; there is no animation. Tapping it opens the
-`NEWS` panel. A CoinGecko status flag takes the line's place while that source has
-a problem. The ticker has no key-focus target; `NEWS` is the key route.
+small loudspeaker mark drawn with lines, and its position `n/3` at the right end.
+Tapping it opens the `NEWS` panel. A CoinGecko status flag takes the line's place
+while that source has a problem. The ticker has no key-focus target; `NEWS` is the
+key route.
+
+A headline longer than the line is split by words into pages of one line each
+(at most four; the last is cut with `...`), balanced so the last page is not a
+stray word. Playback runs once per refresh: it starts whenever a news fetch
+succeeds (so on each host tick, a manual refresh, or selecting `NEWS` when it was
+stale) and at startup for cached headlines. There are no ticks, so no playback
+from a timer, in MANUAL mode:
+
+- It starts at headline 1, page 1, and moves through every page of every headline
+  using the host timer `ctx:after`. Each page shows for 1 s, except the last page
+  of a headline, which shows for 5 s before the next headline begins.
+- After the last headline's final page the ticker returns to headline 1, page 1
+  and stops, so the screen is still until the next refresh.
+- A new playback restarts from the beginning. Leaving the app
+  cancels the timer. No frame is requested while an asset picker is open.
+
+Each page change is one screen frame. A cycle of three two-page headlines is six
+frames in about 18 s, so AUTO 1 MIN costs about nine extra frames a minute. The
+host forces a full-screen refresh after every 29 partial frames.
 
 ## Navigation
 
@@ -86,8 +104,8 @@ Extend the unit and fake-host tests to cover:
   malformed item, and the channel title being skipped.
 - `NEWS` tab: it appears, persists, and the chart is not fetched while it is
   selected; news is fetched on every tick.
-- Ticker: shows the current headline with `n/total`, advances on each tick, and
-  opens `NEWS` when tapped.
+- Ticker: pagination of a long headline, the playback order and timings with a
+  fake timer, restart on a tick, rest on headline 1, and opening `NEWS` when tapped.
 - Immediate fetch on selection when stale, and failure keeping cached headlines
   with backoff.
 - Key navigation reaches the `NEWS` tab.

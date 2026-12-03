@@ -11,6 +11,18 @@ local files, drawn, hits, fail, tick_ms, last_url, saved_prefs = {}, {}, {}, {},
 local epoch = 100000
 local millis = 0
 local clock_minute = 5
+local timers = {}
+-- Runs the oldest pending host timer and returns the delay it was set with.
+local function run_timer()
+  for _, t in ipairs(timers) do
+    if not t.done then t.done = true; t.fn(); return t.ms end
+  end
+end
+local function pending_timers()
+  local n = 0
+  for _, t in ipairs(timers) do if not t.done then n = n + 1 end end
+  return n
+end
 -- Ordered: the klines URL also contains "binance", so it must be matched first.
 local BODIES = {
   {"klines", '{{1,"1","2","1","100","5"},{2,"1","2","1","110","6"},{3,"1","2","1","105","4"},{4,"1","2","1","105","4"},{5,"1","2","1","105","4"},{6,"1","2","1","105","4"},{7,"1","2","1","105","4"},{8,"1","2","1","105","4"}}'},
@@ -18,7 +30,7 @@ local BODIES = {
   {"markets", '{{current_price=150,price_change_percentage_24h=2}}'},
   {"global", '{data={total_market_cap={usd=2e12},total_volume={usd=1e11},market_cap_percentage={btc=50}}}'},
   {"alternative", '{data={{value="60",value_classification="Greed"}}}'},
-  {"coindesk", '<rss><channel><title>CoinDesk</title><item><title><![CDATA[Fed &amp; bitcoin: calm before the storm]]></title><pubDate>Thu, 03 Dec 2026 12:10:56 +0000</pubDate></item><item><title>Second headline</title></item></channel></rss>'},
+  {"coindesk", '<rss><channel><title>CoinDesk</title><item><title><![CDATA[Fed &amp; bitcoin: calm before the storm]]></title><pubDate>Thu, 03 Dec 2026 12:10:56 +0000</pubDate></item><item><title>Second headline that is long enough to need a second line on the ticker</title></item></channel></rss>'},
   {"kraken", '{error={},result={XXMRZUSD={{1,"100","110","90","105","102","12",3},{2,"105","120","100","115","110","24",4}},last=2}}'},
 }
 local C = {
@@ -53,6 +65,12 @@ local C = {
     end,
   },
   set_tick = function(_, ms) tick_ms = ms end,
+  after = function(_, ms, fn)
+    local t = {ms = ms, fn = fn}
+    t.cancel = function() t.done = true end
+    timers[#timers + 1] = t
+    return t
+  end,
   invalidate = function() end,
 }
 local g = {clear = function() drawn = {} end, text = function(_, x, y, s) drawn[#drawn + 1] = s end, line = function() end,
@@ -72,6 +90,21 @@ eq(hits.coindesk, 1, "news on load, for the ticker")
 on_draw(C, g)
 assert(screen():find("Fed & bitcoin: calm before the storm", 1, true), "ticker shows the first headline")
 assert(screen():find("1/2", 1, true), "ticker position")
+eq(pending_timers(), 1, "ticker playback started on load")
+
+-- Playback: a one-page headline holds 5 s, then the long one is shown page by page (1 s), holds
+-- 5 s on its last page, and the line returns to headline 1 and stays still.
+eq(run_timer(), 5000, "single-page headline pauses before the next one")
+on_draw(C, g)
+assert(screen():find("2/2", 1, true) and screen():find("Second headline", 1, true), "ticker moves to the second headline")
+assert(not screen():find("ticker", 1, true), "first page of a long headline")
+eq(run_timer(), 1000, "page interval")
+on_draw(C, g)
+assert(screen():find("second line on the ticker", 1, true) and screen():find("2/2", 1, true), "second page")
+eq(run_timer(), 5000, "last page pauses")
+on_draw(C, g)
+assert(screen():find("1/2", 1, true) and screen():find("Fed & bitcoin", 1, true), "returns to the first headline")
+eq(pending_timers(), 0, "ticker stays still after one round")
 
 -- Every active source follows the selected auto-refresh interval.
 reset_hits(); epoch = epoch + 60; clock_minute = 6
@@ -84,7 +117,8 @@ eq(hits.coindesk, 1, "news on tick")
 eq(hits.markets, nil, "unselected xmr remains inactive")
 on_draw(C, g)
 assert(screen():find("Refreshed at 09:06", 1, true), "global freshness follows the auto tick")
-assert(screen():find("Second headline", 1, true) and screen():find("2/2", 1, true), "ticker rotates on each tick")
+eq(pending_timers(), 1, "a tick replays the ticker")
+assert(screen():find("1/2", 1, true), "ticker restarts at the first headline")
 assert(not screen():find("CoinGecko", 1, true), "global source label hidden after loading")
 assert(not screen():find("cached", 1, true), "nothing flagged when all fresh")
 assert(not screen():find("updated", 1, true), "no status chatter")

@@ -25,7 +25,7 @@
 --                 (Binance), xmr, global (CoinGecko), fng (Alternative.me)
 --   refresh_label text of the interval button
 --   chart_tf      selected chart timeframe, one of market.TIMEFRAMES
---   ticker_index  which headline the line under the market strip shows (wraps around)
+--   ticker_item   headline and ticker_page its page shown on the line under the market strip
 --   show_news     true when the headlines replace the chart (flags.news is their freshness)
 --   news_offset   local time zone offset in seconds, for the headline times
 --   error         message for the bottom line, or nil
@@ -230,7 +230,46 @@ local function shorten(ui, s, width)
   return s .. "..."
 end
 
+-- Headlines: `max_lines` lines of `s` wrapped to `width` px, the last one ending in "..." when cut.
+local function wrap_lines(ui, s, width, max_lines)
+  local lines, line = {}, ""
+  for word in s:gmatch("%S+") do
+    local trial = line == "" and word or (line .. " " .. word)
+    if line ~= "" and text_width(ui, trial, "small") > width then
+      lines[#lines + 1], line = line, word
+    else
+      line = trial
+    end
+  end
+  lines[#lines + 1] = line
+  if #lines > max_lines then
+    lines = {table.unpack(lines, 1, max_lines)}
+    lines[max_lines] = shorten(ui, lines[max_lines] .. "...", width)
+  end
+  return lines
+end
+
 local TICKER_INDENT = 24   -- headline text starts right of the speaker mark
+local TICKER_MAX_PAGES = 4
+
+-- A headline split into one-line pages for the ticker under the market strip. main.lua uses
+-- the page count to time the playback, draw_global shows one page at a time.
+function M.ticker_pages(fonts, title)
+  local ui = {fonts = fonts}
+  local room = RIGHT - LEFT - TICKER_INDENT - text_width(ui, "9/9", "small") - 10
+  local pages = wrap_lines(ui, title, room, TICKER_MAX_PAGES)
+  -- Even out the pages so the last one is not a stray word: narrow the line while the count holds.
+  local count = #pages
+  if count > 1 and count < TICKER_MAX_PAGES then
+    local width = room
+    while width > room / 2 do
+      local try = wrap_lines(ui, title, width - 8, TICKER_MAX_PAGES)
+      if #try ~= count then break end
+      pages, width = try, width - 8
+    end
+  end
+  return pages
+end
 
 -- Small loudspeaker mark, 17 px wide and 14 tall, drawn as lines so it does not depend on font glyphs.
 local function speaker_mark(ui, x, y)
@@ -256,16 +295,15 @@ local function draw_global(ui, state, view)
   end
   ui.g:line(164, 70, 164, 112)
   ui.g:line(322, 70, 322, 112)
-  -- One line of rotating headline, "n/total" at its right end. A source problem takes its place.
+  -- One page of the current headline, "n/total" at its right end. A source problem takes its place.
   if flags.global then
     text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small")
   elseif #state.news > 0 then
-    local n = (view.ticker_index - 1) % #state.news + 1
-    local count = n .. "/" .. #state.news
-    local room = RIGHT - LEFT - TICKER_INDENT - text_width(ui, count, "small") - 10
+    local n = math.max(1, math.min(view.ticker_item, #state.news))
+    local pages = M.ticker_pages(ui.fonts, state.news[n].title)
     speaker_mark(ui, LEFT, 118)
-    text(ui, LEFT + TICKER_INDENT, 116, shorten(ui, state.news[n].title, room), "small")
-    text_right(ui, RIGHT, 116, count, "small")
+    text(ui, LEFT + TICKER_INDENT, 116, pages[math.max(1, math.min(view.ticker_page, #pages))], "small")
+    text_right(ui, RIGHT, 116, n .. "/" .. #state.news, "small")
   end
   rule(ui, 140)
 end
@@ -425,25 +463,6 @@ local function draw_tabs(ui, active)
     if tab.id == active then ui.g:rect(tab.x + 3, TAB_Y + 3, tab.w - 6, TAB_H - 6) end
     text_center(ui, tab.x + tab.w / 2, TAB_Y + 4, tab.label, "small")
   end
-end
-
--- Headlines: `max_lines` lines of `s` wrapped to `width` px, the last one ending in "..." when cut.
-local function wrap_lines(ui, s, width, max_lines)
-  local lines, line = {}, ""
-  for word in s:gmatch("%S+") do
-    local trial = line == "" and word or (line .. " " .. word)
-    if line ~= "" and text_width(ui, trial, "small") > width then
-      lines[#lines + 1], line = line, word
-    else
-      line = trial
-    end
-  end
-  lines[#lines + 1] = line
-  if #lines > max_lines then
-    lines = {table.unpack(lines, 1, max_lines)}
-    lines[max_lines] = shorten(ui, lines[max_lines] .. "...", width)
-  end
-  return lines
 end
 
 local NEWS_TOP, NEWS_ITEM_H, NEWS_LINE_H, NEWS_LINES = 549, 56, 18, 3

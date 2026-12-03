@@ -87,8 +87,6 @@ local selecting, asset_page, pending_assets = nil, 1, {}
 -- Keyboard focus is transient: dashboard targets use their semantic hit id and
 -- the picker uses its one-based row number.
 local focus, picker_focus = nil, nil
--- Which headline the ticker line under the market strip shows; moves on every host tick.
-local ticker_index = 1
 local last_picker_press
 
 local function selected_assets()
@@ -140,6 +138,52 @@ end
 
 local function invalidate()
   if C then pcall(function() C:invalidate() end) end
+end
+
+-- Ticker line under the market strip: one headline page at a time, played once per refresh.
+-- Each page shows for TICKER_PAGE_MS, the last page of a headline for TICKER_PAUSE_MS; after the
+-- last headline the line returns to headline 1, page 1 and stays still until the next refresh.
+local TICKER_PAGE_MS, TICKER_PAUSE_MS = 1000, 5000
+local ticker = {item = 1, page = 1, timer = nil}
+local schedule_ticker
+
+local function ticker_pages(item)
+  local headline = state.news[item]
+  return headline and #Renderer.ticker_pages(C and C.fonts, headline.title) or 0
+end
+
+local function stop_ticker()
+  if ticker.timer then pcall(function() ticker.timer:cancel() end) end
+  ticker.timer = nil
+end
+
+local function ticker_step()
+  ticker.timer = nil
+  local moved = true
+  if ticker.page < ticker_pages(ticker.item) then
+    ticker.page = ticker.page + 1
+  elseif ticker.item < #state.news then
+    ticker.item, ticker.page = ticker.item + 1, 1
+  else
+    moved = ticker.item ~= 1 or ticker.page ~= 1
+    ticker.item, ticker.page = 1, 1
+  end
+  if moved and not selecting then invalidate() end
+  if ticker.item ~= 1 or ticker.page ~= 1 then schedule_ticker() end
+end
+
+schedule_ticker = function()
+  local last = ticker.page >= ticker_pages(ticker.item)
+  pcall(function()
+    ticker.timer = C:after(last and TICKER_PAUSE_MS or TICKER_PAGE_MS, ticker_step)
+  end)
+end
+
+-- (Re)start the playback from headline 1, page 1.
+local function start_ticker()
+  stop_ticker()
+  ticker.item, ticker.page = 1, 1
+  if #state.news > 0 then schedule_ticker() end
 end
 
 -- A chart is fetched again on selection only when this old.
@@ -262,6 +306,7 @@ local function fetch(name)
       s.stamp = stamp_text() or s.stamp
       s.error = nil
       Storage.save_cache(C, state)
+      if name == "news" then start_ticker() end   -- fresh headlines: play the ticker once
     else
       s.fails = s.fails + 1
       s.next_try = now_sec() + Api.backoff_sec(s.fails)
@@ -490,7 +535,8 @@ local function build_view()
     clock = clock_text(),
     chart_tf = prefs.chart_tf,
     show_news = prefs.show_news,
-    ticker_index = ticker_index,
+    ticker_item = ticker.item,
+    ticker_page = ticker.page,
     news_offset = news_offset(),
     chart_asset = Market.asset(prefs.chart_asset),
     chart_key = chart_key(prefs.chart_asset, prefs.chart_tf),
@@ -531,6 +577,7 @@ function on_load(c)
     apply_tick()
     Api.hold_wifi(C)
     refresh_due()
+    start_ticker()   -- plays the cached headlines until fresh ones arrive
   end)
   if not ok then state.status = "Startup: " .. tostring(err) end
 end
@@ -538,7 +585,6 @@ end
 -- Host hook: periodic tick (period set by C:set_tick). Never called in manual mode.
 function on_tick(c, dt)
   state.status = nil
-  ticker_index = ticker_index % math.max(#state.news, 1) + 1
   local ok, err = pcall(refresh_due)
   if not ok then state.status = "Tick error: " .. tostring(err) end
 end
@@ -612,7 +658,8 @@ function on_input(c, ev)
   return true
 end
 
--- Host hook: app closing. Stop holding Wi-Fi up.
+-- Host hook: app closing. Stop the ticker and stop holding Wi-Fi up.
 function on_leave()
+  stop_ticker()
   Api.release_wifi(C)
 end
