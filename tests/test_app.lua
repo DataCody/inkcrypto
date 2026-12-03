@@ -116,23 +116,24 @@ eq(hits.alternative, 1, "fng on load")
 eq(hits.coindesk, 1, "news on load, for the ticker")
 on_draw(C, g)
 assert(screen():find("Fed & bitcoin: calm before the storm", 1, true), "ticker shows the newest headline of today")
-assert(screen():find("1/2", 1, true), "two headlines in the cycle: live blog and yesterday's item are left out")
+assert(not screen():find("Live updates", 1, true), "the live blog is filtered out")
 eq(pending_timers(), 1, "ticker rolling started on load")
 
 -- Rolling: the one-page headline stays for its 30 s slot, the long one repeats its two pages every
 -- 2 s (eight passes fill its slot), then the cycle starts again.
 eq(run_timer(), 30000, "slot of a one-page headline is 60 s / 2")
 on_draw(C, g)
-assert(screen():find("2/2", 1, true) and screen():find("Second headline", 1, true), "ticker moves to the second headline")
+assert(screen():find("Second headline", 1, true) and not screen():find("Fed & bitcoin", 1, true), "ticker moves to the second headline")
 assert(not screen():find("ticker", 1, true), "first page of a long headline")
 local before = invalidations
 eq(run_timer(), 2000, "page interval is 2 s")
 assert(invalidations > before, "a page change redraws")
 on_draw(C, g)
-assert(screen():find("second line on the ticker", 1, true) and screen():find("2/2", 1, true), "second page")
+assert(screen():find("second line on the ticker", 1, true), "second page")
 for _ = 1, 15 do run_timer() end
 on_draw(C, g)
-assert(screen():find("1/2", 1, true) and screen():find("Fed & bitcoin", 1, true), "back at the newest headline after the passes")
+assert(screen():find("Fed & bitcoin", 1, true) and not screen():find("Second headline", 1, true), "back at the newest headline after the passes")
+assert(not screen():find("1/2", 1, true) and not screen():find("%d/%d"), "no position counter")
 eq(pending_timers(), 1, "and it keeps rolling")
 
 -- Every active source follows the selected auto-refresh interval.
@@ -147,7 +148,7 @@ eq(hits.markets, nil, "unselected xmr remains inactive")
 on_draw(C, g)
 assert(screen():find("Refreshed at 2026-12-03 09:06", 1, true), "global freshness follows the auto tick")
 eq(pending_timers(), 1, "an unchanged cycle keeps its timer")
-assert(screen():find("1/2", 1, true), "and its place")
+assert(screen():find("Fed & bitcoin", 1, true), "and its place")
 assert(not screen():find("CoinGecko", 1, true), "global source label hidden after loading")
 assert(not screen():find("cached", 1, true), "nothing flagged when all fresh")
 assert(not screen():find("updated", 1, true), "no status chatter")
@@ -229,7 +230,7 @@ eq(hits.coindesk, 1, "manual refresh includes news")
 -- A changed cycle continues at the headline that was showing.
 run_timer()
 on_draw(C, g)
-assert(screen():find("2/2", 1, true) and screen():find("Second headline", 1, true), "second headline showing")
+assert(screen():find("Second headline", 1, true), "second headline showing")
 news_body = feed({
   {title = "A brand new headline just arrived", pub = "Thu, 03 Dec 2026 09:00:00 +0000"},
   {title = "Fed &amp; bitcoin: calm before the storm", pub = "Thu, 03 Dec 2026 08:30:00 +0000"},
@@ -238,7 +239,7 @@ news_body = feed({
 epoch = epoch + 60
 on_tick(C, 60000)
 on_draw(C, g)
-assert(screen():find("3/3", 1, true) and screen():find("Second headline", 1, true), "cycle of three continues at the headline it was on")
+assert(screen():find("Second headline", 1, true) and not screen():find("brand new", 1, true), "cycle of three continues at the headline it was on")
 
 -- The reader: a busy day of twelve headlines, each with a long summary.
 local items = {}
@@ -250,15 +251,20 @@ news_body = feed(items)
 epoch = epoch + 60
 on_tick(C, 60000)
 on_draw(C, g)
-assert(screen():find("1/12", 1, true), "twelve one-page headlines fit in the minute")
-eq(run_timer(), 5000, "each gets a 5 s slot")
+assert(screen():find("Headline number 01", 1, true), "the newest of the twelve")
+eq(run_timer(), 12000, "the cycle is the newest five, 60 s / 5 each")
 before = invalidations
-run_timer()
+run_timer(); run_timer(); run_timer()
 assert(invalidations > before, "ticker keeps redrawing on the dashboard")
-run_timer(); run_timer()
--- The ticker is at headline 5 (run_timer moved on once per call): tapping it opens the reader there.
 on_draw(C, g)
-assert(screen():find("5/12", 1, true), "ticker at the fifth headline")
+assert(screen():find("Headline number 05", 1, true), "ticker at the fifth headline")
+run_timer()
+on_draw(C, g)
+assert(screen():find("Headline number 01", 1, true) and not screen():find("Headline number 06", 1, true), "the cycle stops at five and starts over")
+run_timer(); run_timer(); run_timer(); run_timer()
+-- The ticker is at headline 5 again: tapping it opens the reader there.
+on_draw(C, g)
+assert(screen():find("Headline number 05", 1, true), "ticker at the fifth headline")
 on_input(C, {type = "pointer", phase = "up", x = 200, y = 125})
 on_draw(C, g)
 assert(screen():find("TODAY'S NEWS", 1, true) and screen():find("12 items", 1, true), "reader opens")

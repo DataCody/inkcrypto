@@ -158,7 +158,7 @@ end
 -- Ticker line under the market strip: today's headlines roll one page at a time (see
 -- News.plan_cycle). The plan is rebuilt whenever the headlines in the cycle change; the
 -- timer keeps running while a modal page is open, it just draws nothing then.
-local TICKER_PAGE_SEC, TICKER_CYCLE_SEC = 2, 60
+local TICKER_PAGE_SEC, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS = 2, 60, 5
 local ticker = {items = {}, plan = {k = 0, steps = {}}, idx = 1, timer = nil, sig = ""}
 local schedule_ticker
 
@@ -166,12 +166,12 @@ local function ticker_step()
   return ticker.plan.steps[ticker.idx]
 end
 
--- The headline, its page and the cycle size now on the ticker line, or nil.
+-- The headline and its page now on the ticker line, or nil.
 local function ticker_view()
   local step = ticker_step()
   local item = step and ticker.items[step.item]
   if not item then return nil end
-  return {title = item.title, page = step.page, n = step.item, count = ticker.plan.k}
+  return {title = item.title, page = step.page}
 end
 
 local function stop_ticker()
@@ -204,7 +204,7 @@ local function rebuild_ticker()
   local list = today_news()
   local counts, titles = {}, {}
   for i, item in ipairs(list) do counts[i] = #Renderer.ticker_pages(C and C.fonts, item.title) end
-  local plan = News.plan_cycle(counts, TICKER_PAGE_SEC, TICKER_CYCLE_SEC)
+  local plan = News.plan_cycle(counts, TICKER_PAGE_SEC, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS)
   for i = 1, plan.k do titles[i] = list[i].title end
   local sig = plan.k .. "|" .. table.concat(titles, "\n")
   if sig == ticker.sig then

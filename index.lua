@@ -700,13 +700,15 @@ end
 
 -- Rolling plan for the ticker line. `page_counts[i]` is how many one-line pages headline i
 -- (newest first) needs. A page shows for `page_sec`. The cycle takes the newest headlines whose
--- single pass (pages x page_sec) adds up to at most `cycle_sec` (at least one), gives each the
+-- single pass (pages x page_sec) adds up to at most `cycle_sec` (at least one, at most
+-- `max_items` when given), gives each the
 -- same slot of cycle_sec / K, and fills it: a one-page headline stays put, a longer one repeats
 -- its pages in whole passes (at least one) until the slot is used up.
 -- Returns {k = K, steps = {{item, page, sec}, ...}}; the steps repeat from the start.
-function M.plan_cycle(page_counts, page_sec, cycle_sec)
+function M.plan_cycle(page_counts, page_sec, cycle_sec, max_items)
   local k, total = 0, 0
   for i, pages in ipairs(page_counts) do
+    if max_items and i > max_items then break end
     local pass = math.max(1, pages) * page_sec
     if k > 0 and total + pass > cycle_sec then break end
     k, total = i, total + pass
@@ -758,8 +760,8 @@ __mods['renderer'] = function()
 --                 (Binance), xmr, global (CoinGecko), fng (Alternative.me)
 --   refresh_label text of the interval button
 --   chart_tf      selected chart timeframe, one of market.TIMEFRAMES
---   ticker        what the line under the market strip shows: {title, page, n, count}
---                 (headline, its page, position and size of the rolling cycle), or nil
+--   ticker        what the line under the market strip shows: {title, page} (a headline and
+--                 which of its one-line pages), or nil
 --   reader        the news reader page when open: {items, scroll, layout}; items are today's
 --                 headlines, layout is reader_layout() of them
 --   error         message for the bottom line, or nil
@@ -988,7 +990,7 @@ local TICKER_MAX_PAGES = 4
 -- the page count to time the playback, draw_global shows one page at a time.
 function M.ticker_pages(fonts, title)
   local ui = {fonts = fonts}
-  local room = RIGHT - LEFT - TICKER_INDENT - text_width(ui, "9/9", "small") - 10
+  local room = RIGHT - LEFT - TICKER_INDENT - 4
   local pages = wrap_lines(ui, title, room, TICKER_MAX_PAGES, "small")
   -- Even out the pages so the last one is not a stray word: narrow the line while the count holds.
   local count = #pages
@@ -1027,7 +1029,7 @@ local function draw_global(ui, state, view)
   end
   ui.g:line(164, 70, 164, 112)
   ui.g:line(322, 70, 322, 112)
-  -- One page of the current headline, "n/count" at its right end. A source problem takes its place.
+  -- One page of the current headline. A source problem takes its place.
   local ticker = view.ticker
   if flags.global then
     text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small")
@@ -1035,7 +1037,6 @@ local function draw_global(ui, state, view)
     local pages = M.ticker_pages(ui.fonts, ticker.title)
     speaker_mark(ui, LEFT, 118)
     text(ui, LEFT + TICKER_INDENT, 116, pages[math.max(1, math.min(ticker.page, #pages))], "small")
-    text_right(ui, RIGHT, 116, ticker.n .. "/" .. ticker.count, "small")
   end
   rule(ui, 140)
 end
@@ -1664,7 +1665,7 @@ end
 -- Ticker line under the market strip: today's headlines roll one page at a time (see
 -- News.plan_cycle). The plan is rebuilt whenever the headlines in the cycle change; the
 -- timer keeps running while a modal page is open, it just draws nothing then.
-local TICKER_PAGE_SEC, TICKER_CYCLE_SEC = 2, 60
+local TICKER_PAGE_SEC, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS = 2, 60, 5
 local ticker = {items = {}, plan = {k = 0, steps = {}}, idx = 1, timer = nil, sig = ""}
 local schedule_ticker
 
@@ -1672,12 +1673,12 @@ local function ticker_step()
   return ticker.plan.steps[ticker.idx]
 end
 
--- The headline, its page and the cycle size now on the ticker line, or nil.
+-- The headline and its page now on the ticker line, or nil.
 local function ticker_view()
   local step = ticker_step()
   local item = step and ticker.items[step.item]
   if not item then return nil end
-  return {title = item.title, page = step.page, n = step.item, count = ticker.plan.k}
+  return {title = item.title, page = step.page}
 end
 
 local function stop_ticker()
@@ -1710,7 +1711,7 @@ local function rebuild_ticker()
   local list = today_news()
   local counts, titles = {}, {}
   for i, item in ipairs(list) do counts[i] = #Renderer.ticker_pages(C and C.fonts, item.title) end
-  local plan = News.plan_cycle(counts, TICKER_PAGE_SEC, TICKER_CYCLE_SEC)
+  local plan = News.plan_cycle(counts, TICKER_PAGE_SEC, TICKER_CYCLE_SEC, TICKER_MAX_ITEMS)
   for i = 1, plan.k do titles[i] = list[i].title end
   local sig = plan.k .. "|" .. table.concat(titles, "\n")
   if sig == ticker.sig then

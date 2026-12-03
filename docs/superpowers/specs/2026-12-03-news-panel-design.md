@@ -34,17 +34,16 @@ on every tick, so it rolls over at midnight without a fetch.
 
 ## Ticker line
 
-One line (y=114 to 139) after a small loudspeaker mark, with `n/K` at the right
-end. A headline longer than the line is split by words into pages of one line each
+One line (y=114 to 139) after a small loudspeaker mark, with no position counter. A headline longer than the line is split by words into pages of one line each
 (at most four, balanced so the last is not a stray word).
 
 Rolling is paced so that new headlines show up within about a minute and nothing
 is cut short:
 
 - A page shows for 2 s.
-- The cycle takes today's newest headlines while their one-pass times (pages x 2 s)
-  add up to at most 60 s; that count is K (at least 1). All of today's headlines
-  when they fit, otherwise the newest K; older ones are in the reader.
+- The cycle takes today's newest five headlines (fewer when today has fewer, or when
+  their one-pass times, pages x 2 s, would add up to more than 60 s); that count is K
+  (at least 1). Older ones are in the reader.
 - Each headline's slot is 60 / K seconds. A headline of one page simply stays for
   its slot (no redraw). A longer one repeats its pages every 2 s, whole passes only,
   at least one, until the slot is used up.

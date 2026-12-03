@@ -155,13 +155,15 @@ end
 
 -- Rolling plan for the ticker line. `page_counts[i]` is how many one-line pages headline i
 -- (newest first) needs. A page shows for `page_sec`. The cycle takes the newest headlines whose
--- single pass (pages x page_sec) adds up to at most `cycle_sec` (at least one), gives each the
+-- single pass (pages x page_sec) adds up to at most `cycle_sec` (at least one, at most
+-- `max_items` when given), gives each the
 -- same slot of cycle_sec / K, and fills it: a one-page headline stays put, a longer one repeats
 -- its pages in whole passes (at least one) until the slot is used up.
 -- Returns {k = K, steps = {{item, page, sec}, ...}}; the steps repeat from the start.
-function M.plan_cycle(page_counts, page_sec, cycle_sec)
+function M.plan_cycle(page_counts, page_sec, cycle_sec, max_items)
   local k, total = 0, 0
   for i, pages in ipairs(page_counts) do
+    if max_items and i > max_items then break end
     local pass = math.max(1, pages) * page_sec
     if k > 0 and total + pass > cycle_sec then break end
     k, total = i, total + pass

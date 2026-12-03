@@ -24,8 +24,8 @@
 --                 (Binance), xmr, global (CoinGecko), fng (Alternative.me)
 --   refresh_label text of the interval button
 --   chart_tf      selected chart timeframe, one of market.TIMEFRAMES
---   ticker        what the line under the market strip shows: {title, page, n, count}
---                 (headline, its page, position and size of the rolling cycle), or nil
+--   ticker        what the line under the market strip shows: {title, page} (a headline and
+--                 which of its one-line pages), or nil
 --   reader        the news reader page when open: {items, scroll, layout}; items are today's
 --                 headlines, layout is reader_layout() of them
 --   error         message for the bottom line, or nil
@@ -254,7 +254,7 @@ local TICKER_MAX_PAGES = 4
 -- the page count to time the playback, draw_global shows one page at a time.
 function M.ticker_pages(fonts, title)
   local ui = {fonts = fonts}
-  local room = RIGHT - LEFT - TICKER_INDENT - text_width(ui, "9/9", "small") - 10
+  local room = RIGHT - LEFT - TICKER_INDENT - 4
   local pages = wrap_lines(ui, title, room, TICKER_MAX_PAGES, "small")
   -- Even out the pages so the last one is not a stray word: narrow the line while the count holds.
   local count = #pages
@@ -293,7 +293,7 @@ local function draw_global(ui, state, view)
   end
   ui.g:line(164, 70, 164, 112)
   ui.g:line(322, 70, 322, 112)
-  -- One page of the current headline, "n/count" at its right end. A source problem takes its place.
+  -- One page of the current headline. A source problem takes its place.
   local ticker = view.ticker
   if flags.global then
     text(ui, LEFT, 116, source_label("CoinGecko", flags.global), "small")
@@ -301,7 +301,6 @@ local function draw_global(ui, state, view)
     local pages = M.ticker_pages(ui.fonts, ticker.title)
     speaker_mark(ui, LEFT, 118)
     text(ui, LEFT + TICKER_INDENT, 116, pages[math.max(1, math.min(ticker.page, #pages))], "small")
-    text_right(ui, RIGHT, 116, ticker.n .. "/" .. ticker.count, "small")
   end
   rule(ui, 140)
 end
