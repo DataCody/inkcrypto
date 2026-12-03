@@ -21,6 +21,7 @@ An e-ink cryptocurrency dashboard for the Xteink X4 Pro running XTOS Licorice. I
 - **Selectable chart:** tap its asset name to open the same asset picker used by the watchlist. The selection is saved independently. Tap 1H, 1D, or 1Y to change the interval; chart data is cached separately per asset and interval. The 1H and 1D views show the most recent 48 hourly or daily candles. The 1Y view fetches 365 daily candles and groups them in batches of up to seven; its boundaries follow daily candles rather than an exact rolling calendar year. Volume bars are hollow for rising or unchanged candles and filled for falling candles.
 - **News:** one line under the market-cap strip rolls through today's [CoinDesk](https://www.coindesk.com/) headlines. A page stays on screen for 0.8 s plus its characters at 17 per second (at least 2 s), following Netflix's reading-speed limit for subtitles. The cycle takes the newest five headlines (about a minute for a full round), so a new headline shows up within a minute; a longer title is split into one-line pages that repeat until the next headline is due, and nothing is cut short. Tap the line (or focus it with the side keys and press OK) to open a scrollable page of all of today's headlines, each with its time, author, section, and summary. Scroll by swiping, with the bar on the right edge, with UP / DOWN, or with the Up / Down keys; BACK or OK closes it. Rolling stops in manual mode and while a page is open. Each page change redraws the screen, so expect up to 30 extra partial refreshes a minute and a full-screen flash about every minute. Low-quality items are filtered out (live blogs, sponsored posts, press releases, opinion, podcasts, videos, very short titles, near-duplicates). A CoinGecko status message replaces the line while that source has a problem. The feed carries only the newest 25 items and a short summary, not the article text (CoinDesk blocks automated article requests), and its roughly 31 KB size has been checked in the simulator only, not yet on a device.
 - **Refresh and cache:** choose manual, one-minute, or five-minute refresh intervals for all active data using the bottom-left button; tap REFRESH or press OK when no key target is focused to request a refresh. Data and preferences are stored locally so the last available data can be shown at startup.
+- **Lock screen:** when the device locks or sleeps the app is closed, so nothing rolls and nothing is fetched; unlocking starts it again with an immediate refresh. The app also declares a lock screen (`lockscreen.lua`): on each lock-screen wake it refreshes prices, global stats, Fear & Greed and headlines when the host allows the network (it does not when the battery is low or Wi-Fi keeps failing), then draws the dashboard from the cache with a "LOCKED" note in place of the buttons. Wakes follow the auto-refresh choice (every 1 or 5 minutes; hourly with no refreshing in manual mode); the host never wakes more often than every 30 seconds. Trends and the chart are not refreshed while locked. The app cannot lock the device after idle time itself: that is the system's setting, and the app does not read it. The lock screen has been tested in the simulator only, so battery use and the manifest entry are unverified on a device.
 - **Side-key navigation:** press Up/Down to focus the dashboard's tappable controls and OK to activate one. In an asset picker, Up/Down moves through assets. Quickly pressing the same direction twice or pressing past the first or last row changes page when available. OK selects the focused asset.
 
 The dotted line in each watchlist trend marks the current price. The header clock is read from the device clock when the screen redraws; it is not a continuously running clock and the app does not report its time zone. The footer's `Refreshed at` timestamp is the last successful global-stat update and follows the selected auto-refresh interval. An error message replaces the timestamp when a source reports an error.
@@ -89,7 +90,7 @@ The key is sent in the `x-cg-demo-api-key` header. Keep the file private and do 
 
 ## Development
 
-The device runs the generated `index.lua`; edit the modules in `src/`, then rebuild and test from the project root:
+The device runs the generated `index.lua` (the app) and `lockscreen.lua` (its lock screen); edit the modules in `src/`, then rebuild and test from the project root:
 
 ```bash
 python3 bundle.py
@@ -98,9 +99,10 @@ lua tests/test_market.lua
 lua tests/test_indicators.lua
 lua tests/test_news.lua
 lua tests/test_app.lua
+lua tests/test_lockscreen.lua
 ```
 
-`src/main.lua` handles state, scheduling, and device hooks; `api.lua` serializes HTTP requests; `market.lua` parses market data and defines the asset list; `indicators.lua` performs display calculations; `news.lua` parses and filters RSS headlines and plans the ticker; `storage.lua` handles cache and preferences; and `renderer.lua` draws the interface and handles hit testing. `tests/test_app.lua` exercises the bundled app with a fake device.
+`src/main.lua` handles state, scheduling, and device hooks; `api.lua` serializes HTTP requests; `market.lua` parses market data and defines the asset list; `indicators.lua` performs display calculations; `news.lua` parses and filters RSS headlines and plans the ticker; `clock.lua` formats clock values; `lockscreen.lua` is the lock-screen entry; `storage.lua` handles cache and preferences; and `renderer.lua` draws the interface and handles hit testing. `tests/test_app.lua` exercises the bundled app with a fake device.
 
 The host permits only one HTTP request at a time, so network calls must go through the queue in `api.lua`. The host also has a drawing-command limit; keep new graphics economical. The upstream packer may include files such as tests and documentation in the package, so inspect its output if package size matters.
 
@@ -111,8 +113,8 @@ InkCrypto is a market display, not a trading or order-entry system.
 Issues and pull requests are welcome. To propose a change:
 
 1. Fork the repository on GitHub and clone your fork.
-2. Create a branch for your change and edit the files in `src/` rather than `index.lua`.
-3. Run `python3 bundle.py` and the Lua tests listed above. Include the regenerated `index.lua` when source changes affect it.
+2. Create a branch for your change and edit the files in `src/` rather than the generated `index.lua` and `lockscreen.lua`.
+3. Run `python3 bundle.py` and the Lua tests listed above. Include the regenerated `index.lua` and `lockscreen.lua` when source changes affect it.
 4. Push your branch to your fork and open a pull request against this repository. Describe the change and how you tested it; include a screenshot for visible UI changes when possible.
 
 You can also fork and modify InkCrypto for your own use without opening a pull request. If you find it useful, a GitHub star is appreciated.

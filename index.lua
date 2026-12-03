@@ -217,6 +217,38 @@ end
 return M
 end
 
+__mods['clock'] = function()
+-- clock.lua
+-- Helpers on the table returned by the device's clock:now(); pure functions.
+
+local M = {}
+
+-- "HH:MM".
+function M.hm(t)
+  return string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
+end
+
+-- "YYYY-MM-DD HH:MM"; just "HH:MM" if the clock has no date fields.
+function M.stamp(t)
+  local y, m, d = tonumber(t.year), tonumber(t.month), tonumber(t.day)
+  if y and m and d then return string.format("%04d-%02d-%02d %s", y, m, d, M.hm(t)) end
+  return M.hm(t)
+end
+
+-- Local time zone offset in seconds, from the difference between the local time of day and
+-- the UTC time of day of the same instant; 0 when the clock has no epoch.
+function M.utc_offset(t)
+  if type(t) ~= "table" or not tonumber(t.epoch_sec) then return 0 end
+  local local_min = (tonumber(t.hour) or 0) * 60 + (tonumber(t.minute) or 0)
+  local utc_min = math.floor(t.epoch_sec / 60) % 1440
+  local diff = (local_min - utc_min) % 1440
+  if diff > 720 then diff = diff - 1440 end
+  return diff * 60
+end
+
+return M
+end
+
 __mods['indicators'] = function()
 -- indicators.lua
 -- Market-wide indicators: global market stats (CoinGecko `/global`) and the
@@ -787,6 +819,7 @@ __mods['renderer'] = function()
 --                 which of its one-line pages), or nil
 --   reader        the news reader page when open: {items, scroll, layout}; items are today's
 --                 headlines, layout is reader_layout() of them
+--   lock_note     lock screen only: a line that takes the place of the two buttons
 --   error         message for the bottom line, or nil
 --   clock         "HH:MM" or nil
 
@@ -1260,6 +1293,10 @@ local function draw_footer(ui, state, view)
   else
     text(ui, LEFT, 728, "Refreshed at " .. (state.src.global.stamp or "--:--"), "small")
   end
+  if view.lock_note then
+    text(ui, LEFT, BUTTON_Y + 4, view.lock_note, "medium")
+    return
+  end
   draw_button(ui, LEFT, BUTTON_Y, LEFT_BUTTON_W, BUTTON_H, view.refresh_label)
   draw_button(ui, RIGHT_BUTTON_X, BUTTON_Y, RIGHT - RIGHT_BUTTON_X, BUTTON_H, "REFRESH")
 end
@@ -1492,6 +1529,22 @@ function M.load_cache(C, state)
   end
 end
 
+-- Change the cache file in place: mutate(data) edits the decoded table (data.src exists) and the
+-- result is written back, so everything it does not touch is kept. For the lock screen, which
+-- refreshes a few sources without the app's full state.
+function M.patch_cache(C, mutate)
+  if not C or not C.storage then return end
+  local data = {}
+  local ok, raw = pcall(function() return C.storage:read(CACHE_FILE) end)
+  if ok and type(raw) == "string" then
+    local good, decoded = pcall(function() return C.json:decode(raw) end)
+    if good and type(decoded) == "table" then data = decoded end
+  end
+  if type(data.src) ~= "table" then data.src = {} end
+  mutate(data)
+  pcall(function() C.storage:write(CACHE_FILE, C.json:encode(data)) end)
+end
+
 -- Write the persisted part of `state` to the cache file.
 function M.save_cache(C, state)
   if not C or not C.storage then return end
@@ -1562,6 +1615,7 @@ local Api = require("api")
 local Market = require("market")
 local Indicators = require("indicators")
 local News = require("news")
+local Clock = require("clock")
 local Storage = require("storage")
 local Renderer = require("renderer")
 
@@ -1652,17 +1706,14 @@ end
 local function clock_text()
   local ok, t = pcall(function() return C.clock:now() end)
   if not ok or type(t) ~= "table" then return nil end
-  return string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
+  return Clock.hm(t)
 end
 
 -- "YYYY-MM-DD HH:MM" for the update stamps; just "HH:MM" if the clock has no date fields.
 local function stamp_text()
   local ok, t = pcall(function() return C.clock:now() end)
   if not ok or type(t) ~= "table" then return nil end
-  local hm = string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
-  local y, m, d = tonumber(t.year), tonumber(t.month), tonumber(t.day)
-  if y and m and d then return string.format("%04d-%02d-%02d %s", y, m, d, hm) end
-  return hm
+  return Clock.stamp(t)
 end
 
 local function invalidate()
@@ -1672,12 +1723,7 @@ end
 -- Local time zone offset in seconds, from the device clock; 0 when unavailable.
 local function news_offset()
   local ok, t = pcall(function() return C.clock:now() end)
-  if not ok or type(t) ~= "table" or not tonumber(t.epoch_sec) then return 0 end
-  local local_min = (tonumber(t.hour) or 0) * 60 + (tonumber(t.minute) or 0)
-  local utc_min = math.floor(t.epoch_sec / 60) % 1440
-  local diff = (local_min - utc_min) % 1440
-  if diff > 720 then diff = diff - 1440 end
-  return diff * 60
+  return ok and Clock.utc_offset(t) or 0
 end
 
 -- Headlines dated today, newest first.

@@ -32,6 +32,7 @@ local Api = require("api")
 local Market = require("market")
 local Indicators = require("indicators")
 local News = require("news")
+local Clock = require("clock")
 local Storage = require("storage")
 local Renderer = require("renderer")
 
@@ -122,17 +123,14 @@ end
 local function clock_text()
   local ok, t = pcall(function() return C.clock:now() end)
   if not ok or type(t) ~= "table" then return nil end
-  return string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
+  return Clock.hm(t)
 end
 
 -- "YYYY-MM-DD HH:MM" for the update stamps; just "HH:MM" if the clock has no date fields.
 local function stamp_text()
   local ok, t = pcall(function() return C.clock:now() end)
   if not ok or type(t) ~= "table" then return nil end
-  local hm = string.format("%02d:%02d", tonumber(t.hour) or 0, tonumber(t.minute) or 0)
-  local y, m, d = tonumber(t.year), tonumber(t.month), tonumber(t.day)
-  if y and m and d then return string.format("%04d-%02d-%02d %s", y, m, d, hm) end
-  return hm
+  return Clock.stamp(t)
 end
 
 local function invalidate()
@@ -142,12 +140,7 @@ end
 -- Local time zone offset in seconds, from the device clock; 0 when unavailable.
 local function news_offset()
   local ok, t = pcall(function() return C.clock:now() end)
-  if not ok or type(t) ~= "table" or not tonumber(t.epoch_sec) then return 0 end
-  local local_min = (tonumber(t.hour) or 0) * 60 + (tonumber(t.minute) or 0)
-  local utc_min = math.floor(t.epoch_sec / 60) % 1440
-  local diff = (local_min - utc_min) % 1440
-  if diff > 720 then diff = diff - 1440 end
-  return diff * 60
+  return ok and Clock.utc_offset(t) or 0
 end
 
 -- Headlines dated today, newest first.

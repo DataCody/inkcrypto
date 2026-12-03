@@ -28,6 +28,7 @@
 --                 which of its one-line pages), or nil
 --   reader        the news reader page when open: {items, scroll, layout}; items are today's
 --                 headlines, layout is reader_layout() of them
+--   lock_note     lock screen only: a line that takes the place of the two buttons
 --   error         message for the bottom line, or nil
 --   clock         "HH:MM" or nil
 
@@ -500,6 +501,10 @@ local function draw_footer(ui, state, view)
     text(ui, LEFT, 728, view.error, "small")
   else
     text(ui, LEFT, 728, "Refreshed at " .. (state.src.global.stamp or "--:--"), "small")
+  end
+  if view.lock_note then
+    text(ui, LEFT, BUTTON_Y + 4, view.lock_note, "medium")
+    return
   end
   draw_button(ui, LEFT, BUTTON_Y, LEFT_BUTTON_W, BUTTON_H, view.refresh_label)
   draw_button(ui, RIGHT_BUTTON_X, BUTTON_Y, RIGHT - RIGHT_BUTTON_X, BUTTON_H, "REFRESH")

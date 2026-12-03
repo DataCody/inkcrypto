@@ -34,6 +34,22 @@ function M.load_cache(C, state)
   end
 end
 
+-- Change the cache file in place: mutate(data) edits the decoded table (data.src exists) and the
+-- result is written back, so everything it does not touch is kept. For the lock screen, which
+-- refreshes a few sources without the app's full state.
+function M.patch_cache(C, mutate)
+  if not C or not C.storage then return end
+  local data = {}
+  local ok, raw = pcall(function() return C.storage:read(CACHE_FILE) end)
+  if ok and type(raw) == "string" then
+    local good, decoded = pcall(function() return C.json:decode(raw) end)
+    if good and type(decoded) == "table" then data = decoded end
+  end
+  if type(data.src) ~= "table" then data.src = {} end
+  mutate(data)
+  pcall(function() C.storage:write(CACHE_FILE, C.json:encode(data)) end)
+end
+
 -- Write the persisted part of `state` to the cache file.
 function M.save_cache(C, state)
   if not C or not C.storage then return end

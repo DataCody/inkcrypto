@@ -32,6 +32,7 @@
 - **侧键导航**：按上 / 下键可依次聚焦页面中的可点击控件，按 OK 等同点触。在币种选择页，上 / 下移动焦点。快速连按同一方向键两次，或在首行继续按上、末行继续按下，都可翻到相邻页。按 OK 选择当前币种。
 - 所有当前启用的数据源都跟随底部按钮选择的间隔刷新；选择手动模式后自动 tick 停止。单次 tick 会产生多个串行 HTTP 请求（包括每个自选币种各自的走势请求）。
 - **新闻**：市值栏下方一行滚动播放今天的 CoinDesk 头条，每页停留 0.8 秒加上按每秒 17 个字符计算的阅读时间（至少 2 秒，参照 Netflix 字幕的阅读速度上限）；一圈取最新的 5 条（约一分钟转一圈），新头条一分钟内就会出现；长标题按行宽分页，在轮到下一条之前重复播放，不会被截断。点击该行（或用侧键聚焦后按 OK）打开阅读页：今天全部头条的可滚动列表，含时间、作者、栏目和摘要，可滑动、点右侧滚动条、点 UP / DOWN 或按侧键上下键滚动，BACK 或 OK 关闭。手动模式和阅读页打开时不滚动。每次翻页都会重绘屏幕，每分钟最多约 30 次局部刷新，约每分钟整屏闪一次。直播条目、赞助、新闻稿、观点、播客、视频、过短标题和近似重复的标题会被筛掉。RSS 只有最新 25 条和一句摘要，没有正文（CoinDesk 会拦截自动抓取文章页）；约 31 KB 的 feed 仅在模拟器里验证过，尚未在真机上验证。
+- **锁屏**：设备锁屏或休眠时应用会被关闭，不再轮播也不再抓取，解锁后重新启动并立即刷新。应用还声明了自己的锁屏（`lockscreen.lua`）：每次锁屏唤醒时，在宿主允许联网的情况下（电量低或 Wi-Fi 连续失败时不允许）刷新价格、全市场数据、恐惧贪婪指数和头条，再用缓存绘制仪表盘，底部用 “LOCKED” 说明代替按钮。唤醒间隔跟随自动刷新的选择（1 或 5 分钟；手动模式下每小时一次且不联网），宿主最短 30 秒唤醒一次。锁屏时不刷新走势线和 K 线。应用自己无法按空闲时间锁屏，那是系统设置，应用也读不到。锁屏只在模拟器里测过，真机上的耗电和 manifest 入口尚未验证。
 - 点击行情表中的币种名称可为该行选择资产，使用 PREV / NEXT 翻页；当前提供 40 个币种，默认 BTC / ETH / SOL / XRP，选择自动保存。列表以 CURRENT 标记当前行、以 ROW 1–4 标记其他行；选中其他行已有的币种会交换两行。点击图表名称也可选择币种，图表选择独立保存，缓存按币种和周期区分；BTC 区间始终显示 BTC。
 - 界面自上而下：页眉（logo、币对、最近一次重绘时间）→ 全市场三栏（市值 / 成交额 / BTC 占比）→ 行情表（ASSET / LAST PRICE / 24H / TREND 四列；走势线中的虚线为当前价）→ 左右并排的恐惧贪婪仪表盘与 BTC 24h 区间条 → 可选币种的 K 线图（蜡烛与成交量同在一个图框内，1H / 1D / 1Y 可点击切换；1Y 将最近 365 根日 K 线按每 7 根汇总）→ 底部更新时间与按钮。
 - 本地 JSON 缓存，启动即显示上次数据。
@@ -44,14 +45,17 @@
 ```
 inkcrypto/
 ├── manifest.json        应用清单（app_id、API 版本、net 权限、入口）
-├── index.lua            打包产物，由 bundle.py 生成 —— 不要手改
-├── bundle.py            把 src/*.lua 合并为单文件 index.lua
+├── index.lua            打包产物（应用），由 bundle.py 生成 —— 不要手改
+├── lockscreen.lua       打包产物（锁屏），由 bundle.py 生成 —— 不要手改
+├── bundle.py            把 src/*.lua 合并为单文件 index.lua 和 lockscreen.lua
 ├── assets/inkcrypto-logo-candles.png  品牌设计稿
 ├── src/
 │   ├── main.lua         应用状态、各来源调度（间隔 / 退避 / 强制刷新）、宿主钩子
 │   ├── api.lua          网络层：JSON GET（超时、HTTP 错误）、各数据源接口、退避、新鲜度标记
 │   ├── market.lua       资产列表、行情解析、价格 / 涨跌幅格式化
 │   ├── indicators.lua   全市场数据与恐惧贪婪指数解析、情绪标签、BTC 区间位置、大数格式化
+│   ├── clock.lua        时钟值格式化、本地时区偏移
+│   ├── lockscreen.lua   锁屏入口：唤醒时刷新缓存并绘制仪表盘
 │   ├── news.lua         RSS 头条解析与质量筛选、今天的头条、轮播排程、本地时间格式化
 │   ├── storage.lua      缓存（market.json）、偏好（prefs.json）、CoinGecko key（settings.txt）
 │   └── renderer.lua     按来源分区绘制、新鲜度提示、底部按钮命中检测
@@ -84,6 +88,7 @@ lua tests/test_market.lua
 lua tests/test_indicators.lua
 lua tests/test_news.lua
 lua tests/test_app.lua
+lua tests/test_lockscreen.lua
 ```
 
 `test_app.lua` 用假设备对象跑完整的 `index.lua`，覆盖 `on_tick` 调度、单来源失败隔离、退避、手动强制刷新与刷新间隔切换。
@@ -174,8 +179,8 @@ python xtpack.py apps/inkcrypto
 欢迎提交 Issue 和 Pull Request。提出代码修改的常见流程：
 
 1. 在 GitHub 上 Fork 本仓库，并将自己的 Fork 克隆到本地。
-2. 创建功能分支，在 `src/` 中修改源码，不要直接编辑 `index.lua`。
-3. 执行 `python3 bundle.py` 和上面列出的四项 Lua 测试；源码改动影响打包产物时，一并提交重新生成的 `index.lua`。
+2. 创建功能分支，在 `src/` 中修改源码，不要直接编辑生成的 `index.lua` 和 `lockscreen.lua`。
+3. 执行 `python3 bundle.py` 和上面列出的 Lua 测试；源码改动影响打包产物时，一并提交重新生成的 `index.lua` 和 `lockscreen.lua`。
 4. 将分支推送到自己的 Fork，向本仓库发起 Pull Request。请说明改动和测试方式；涉及界面变化时，尽量附上截图。
 
 你也可以 Fork 并按自己的需要修改，无须提交 Pull Request。如果觉得项目有用，欢迎在 GitHub 上点 Star。

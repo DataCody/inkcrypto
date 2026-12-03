@@ -8,5 +8,11 @@
   "api": "2.26",
   "permissions": [
     "net"
-  ]
+  ],
+  "lockscreen": {
+    "enabled": true,
+    "entry": "lockscreen.lua",
+    "interval_sec": 60,
+    "net": true
+  }
 }
