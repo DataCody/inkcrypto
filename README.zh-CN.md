@@ -16,10 +16,14 @@
 
 ## 界面预览
 
-<p>
-  <img src="docs/screenshot.png" width="320" alt="InkCrypto 行情看板">
-  <img src="docs/asset-picker.png" width="320" alt="自选币种列表">
-</p>
+| 行情看板 | 休眠锁屏 |
+| :---: | :---: |
+| <img src="docs/screenshots/v0.1.7/dashboard.png" width="320" alt="行情看板"> | <img src="docs/screenshots/v0.1.7/lockscreen.png" width="320" alt="休眠锁屏"> |
+
+| 自选币种 | 新闻阅读 |
+| :---: | :---: |
+| <img src="docs/screenshots/v0.1.7/asset-picker.png" width="320" alt="自选币种"> | <img src="docs/screenshots/v0.1.7/news.png" width="320" alt="新闻阅读"> |
+
 
 *截图来自 inkemu 模拟器，价格仅供展示。v0.1.7 的锁屏唤醒、耗电和闪屏表现仍待真机验证。*
 

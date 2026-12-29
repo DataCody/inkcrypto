@@ -16,10 +16,14 @@ Tap **LOCK ON** and confirm the system prompt. Press the power button briefly to
 
 ## Preview
 
-<p>
-  <img src="docs/screenshot.png" width="320" alt="InkCrypto dashboard">
-  <img src="docs/asset-picker.png" width="320" alt="Watchlist asset picker">
-</p>
+| Dashboard | Lock screen |
+| :---: | :---: |
+| <img src="docs/screenshots/v0.1.7/dashboard.png" width="320" alt="Dashboard"> | <img src="docs/screenshots/v0.1.7/lockscreen.png" width="320" alt="Lock screen"> |
+
+| Watchlist picker | News reader |
+| :---: | :---: |
+| <img src="docs/screenshots/v0.1.7/asset-picker.png" width="320" alt="Watchlist picker"> | <img src="docs/screenshots/v0.1.7/news.png" width="320" alt="News reader"> |
+
 
 *Captured in inkemu with illustrative prices. Lock-screen wake behavior, power use and screen flashing in v0.1.7 still need hardware testing.*
 
