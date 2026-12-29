@@ -1,16 +1,27 @@
-# InkCrypto
+# InkCrypto v0.1.7
 
-An e-ink cryptocurrency dashboard for the Xteink X4 Pro running XTOS Licorice. InkCrypto displays a customizable watchlist, market indicators, and a selectable candlestick chart in a compact monochrome interface.
+An e-ink crypto dashboard for **Xteink X4 Pro**. Track four assets, explore candlestick charts and read headlines. Set the dashboard as your sleep screen to keep prices visible while the reader is locked.
 
-[简体中文](README.zh-CN.md)
+**[Download inkcrypto-0.1.7.xtapp](https://github.com/DataCody/inkcrypto/releases/download/v0.1.7/inkcrypto-0.1.7.xtapp)** · [Release notes](https://github.com/DataCody/inkcrypto/releases/tag/v0.1.7) · [简体中文](README.zh-CN.md)
 
-![InkCrypto dashboard in the inkemu simulator](docs/screenshot.png)
+## Install or update
 
-*Simulator screenshot with live market data; prices are illustrative. InkCrypto is a source prototype and has not yet been verified on a physical device.*
+Requires XTOS Licorice with Ink App support. InkCrypto targets API 2.26 and uses Wi-Fi for market data.
 
-![Asset picker showing current and occupied watchlist rows](docs/asset-picker.png)
+1. Download the `.xtapp` above. Put the reader in USB mode and copy the file to the root of its SD card.
+2. Safely eject the reader and exit USB mode. Open **All Files**, select the **All** filter, tap the package and confirm **Install**.
+3. Connect to Wi-Fi and open **Side menu → Ink App → InkCrypto**. If Ink App is hidden, open **Settings → About** and quickly tap **Model** ten times.
 
-*Asset picker: CURRENT marks the row being edited; ROW 1–4 show assets already in the watchlist.*
+Tap **LOCK ON** and confirm the system prompt. Press the power button briefly to test the sleep screen. Tap **LOCK OFF** after unlocking to clear the selection. The left button cycles between one minute, five minutes and manual mode. **REFRESH** requests an immediate update.
+
+## Preview
+
+<p>
+  <img src="docs/screenshot.png" width="320" alt="InkCrypto dashboard">
+  <img src="docs/asset-picker.png" width="320" alt="Watchlist asset picker">
+</p>
+
+*Captured in inkemu with illustrative prices. Lock-screen wake behavior, power use and screen flashing in v0.1.7 still need hardware testing.*
 
 ## What it shows
 
@@ -58,7 +69,7 @@ inkemu run . --net live --fresh --state /tmp/inkcrypto-emu \
 
 The simulator uses virtual time; `wait 130s` advances its clock without waiting 130 seconds in real time. The application requests live market data in these examples.
 
-## Build and install on a device
+## Build from source
 
 The manifest targets API 2.26 and requests network permission. Check the device firmware and API compatibility before installing. Packaging requires the upstream [touch-licorice-apps](https://github.com/omer-faruq-xteink/touch-licorice-apps) tools; the following example uses macOS:
 
@@ -69,16 +80,15 @@ cd touch-licorice-apps
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip cryptography Pillow
-cp -R /path/to/inkcrypto ./apps/inkcrypto
-python apps/inkcrypto/bundle.py
+cd /path/to/inkcrypto
+python bundle.py
+cd -
+mkdir -p apps/inkcrypto
+cp /path/to/inkcrypto/{manifest.json,index.lua,lockscreen.lua,icon.png} apps/inkcrypto/
 python xtpack.py apps/inkcrypto
 ```
 
-Find the resulting `.xtapp` under `dist/`, subject to the packer's output. Copy it to the SD card in USB mode, safely eject the device, then open the file in **All Files** to install it. The app can then be opened from **Ink App**. The Chinese guide includes additional device-menu notes.
-
-The device build and installation flow have not yet been verified on physical hardware. In particular, check layout, refresh behavior, network access, and firmware compatibility on your device.
-
-Tap **LOCK ON** in the bottom center and confirm the system prompt. **LOCK OFF** clears the selection. A short power-button press puts the reader to sleep. The dashboard shows **LOCKED** during sleep.
+Install the resulting `.xtapp` from `dist/` using the instructions above.
 
 ## CoinGecko API key
 

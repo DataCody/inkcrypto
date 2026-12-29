@@ -1,16 +1,27 @@
-# InkCrypto 0.1.7
+# InkCrypto v0.1.7
 
-[English](README.md) · 简体中文
+适用于 **Xteink X4 Pro** 的墨水屏加密货币行情看板。查看四个自选币种、K 线和新闻，也可以把行情页设为休眠锁屏。
 
-运行在 Xteink X4 Pro（XTOS Licorice）上的加密货币行情 Lua InkApp，黑白低填充的电子墨水界面。目前是源码原型，尚未在真机验证。
+**[下载安装包 inkcrypto-0.1.7.xtapp](https://github.com/DataCody/inkcrypto/releases/download/v0.1.7/inkcrypto-0.1.7.xtapp)** · [发布说明](https://github.com/DataCody/inkcrypto/releases/tag/v0.1.7) · [English](README.md)
 
-![InkCrypto 模拟器产品截图](docs/screenshot.png)
+## 安装与升级
 
-*截图来自模拟器的实时行情，价格仅作展示。*
+需要支持 Ink App 的 XTOS Licorice 固件。应用使用 API 2.26，联网更新行情。
 
-![自选币种列表及行号标记](docs/asset-picker.png)
+1. 下载上方的 `.xtapp` 文件。将阅读器切换到 USB 模式，把安装包复制到 SD 卡根目录。
+2. 安全弹出设备并退出 USB 模式。在「全部文件」中选择「全部」筛选，点击安装包并确认安装。
+3. 连接 Wi-Fi，打开「侧边菜单 → Ink App → InkCrypto」。如果找不到 Ink App，进入「设置 → 关于」，快速连点「型号」十次。
 
-*自选列表中，CURRENT 表示当前行的币种，ROW 1–4 表示行情表中已选择的其他币种。*
+点击底部 **LOCK ON**，在系统弹窗中确认，再短按电源键查看锁屏。解锁后点击 **LOCK OFF** 可取消。左侧按钮切换 1 分钟、5 分钟和手动刷新，右侧 **REFRESH** 立即刷新。
+
+## 界面预览
+
+<p>
+  <img src="docs/screenshot.png" width="320" alt="InkCrypto 行情看板">
+  <img src="docs/asset-picker.png" width="320" alt="自选币种列表">
+</p>
+
+*截图来自 inkemu 模拟器，价格仅供展示。v0.1.7 的锁屏唤醒、耗电和闪屏表现仍待真机验证。*
 
 ## 功能
 
@@ -146,11 +157,14 @@ source .venv/bin/activate
 python -m pip install --upgrade pip cryptography Pillow
 ```
 
-把本 `inkcrypto/` 目录复制到上游仓库的 `apps/` 下，生成并打包：
+先生成两个 Lua 入口，再将清单、入口和图标复制到上游仓库打包。
 
 ```bash
-cp -R /path/to/inkcrypto ./apps/inkcrypto
-python apps/inkcrypto/bundle.py
+cd /path/to/inkcrypto
+python bundle.py
+cd -
+mkdir -p apps/inkcrypto
+cp /path/to/inkcrypto/{manifest.json,index.lua,lockscreen.lua,icon.png} apps/inkcrypto/
 python xtpack.py apps/inkcrypto
 ```
 
@@ -158,20 +172,8 @@ python xtpack.py apps/inkcrypto
 
 也可以把该目录并入上游仓库后运行 `python build_all.py`，它会自动先执行各应用的 `bundle.py`。
 
-## 安装
-
-1. 将 X4 Pro 切到 USB 模式，把 `inkcrypto.xtapp` 复制到 SD 卡根目录。
-2. 安全弹出并退出 USB 模式。
-3. 在阅读器中打开 All Files，点击 `inkcrypto.xtapp` 并确认 Install。
-4. 如看不到 Ink App：设置 > 关于 > 快速连点 Model 十次。
-5. 抽屉 > Ink App > InkCrypto。
-
-点击底部中间的 **LOCK ON**，在系统弹窗中确认。短按电源键进入休眠，行情页底部应显示 **LOCKED**。如需取消，解锁后点击 **LOCK OFF**。
-
 ## 注意事项
 
-- 这是源码原型，不是已验证的 `.xtapp` 二进制，必须用上游打包器打包。
-- 尚未在实体设备上运行。请在你的固件上确认 `on_tick` 能按 `set_tick` 的周期送达，并检查各区块文字没有超出 480 px 宽度（字体宽度只能在真机上确认）；若不会自动 tick，可选择“手动”模式。
 - Binance 的自选币种是 USDT 计价的交易所价格，不是综合 USD 指数，USDT 可能略微偏离 USD；XMR 行情表来自 CoinGecko，图表来自 Kraken XMR/USD，价格可能不同。
 - CoinGecko 市场数据与 Binance 行情来源不同，数值可能不一致。
 - 请勿将本应用用作交易或下单系统。
