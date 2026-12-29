@@ -54,6 +54,7 @@ local BODIES = {
   {"global", '{data={total_market_cap={usd=2e12},total_volume={usd=1e11},market_cap_percentage={btc=50}}}'},
   {"alternative", '{data={{value="60",value_classification="Greed"}}}'},
   {"coindesk", function() return news_body end},
+  {"theblock", function() return news_body end},
   {"kraken", '{error={},result={XXMRZUSD={{1,"100","110","90","105","102","12",3},{2,"105","120","100","115","110","24",4}},last=2}}'},
 }
 local C = {
@@ -85,7 +86,7 @@ local C = {
         if r.url:find(key, 1, true) then
           hits[key] = (hits[key] or 0) + 1
           last_url = r.url
-          if fail[key] then cb(nil, {status = 500, body = "err"}) else cb(nil, {status = 200, body = body}) end
+          if fail[key] then cb(nil, {status = tonumber(fail[key]) or 500, body = "err"}) else cb(nil, {status = 200, body = body}) end
           return
         end
       end
@@ -107,6 +108,7 @@ local function reset_hits() hits = {} end
 
 -- load: default 1 min tick, everything fetched once
 on_load(C)
+eq(invalidations, 1, "one redraw for all startup requests")
 eq(tick_ms, 60000, "default tick is 60 s")
 eq(hits.binance, 1, "binance on load")
 eq(hits.klines, 5, "klines: four trends + the 1h chart")
@@ -119,15 +121,15 @@ assert(screen():find("Fed & bitcoin: calm before the storm", 1, true), "ticker s
 assert(not screen():find("Live updates", 1, true), "the live blog is filtered out")
 eq(pending_timers(), 1, "ticker rolling started on load")
 
--- Rolling: the one-page headline stays for its 30 s slot, the long one repeats its two pages, each
--- for as long as its characters need (0.8 s + 17 characters a second), then the cycle starts again.
+-- Rolling: the one-page headline stays for its 30 s slot, the long one shows its two pages, each
+-- for half its slot, then the cycle starts again.
 eq(run_timer(), 30000, "slot of a one-page headline is 60 s / 2")
 on_draw(C, g)
 assert(screen():find("Second headline", 1, true) and not screen():find("Fed & bitcoin", 1, true), "ticker moves to the second headline")
 assert(not screen():find("ticker", 1, true), "first page of a long headline")
 local before = invalidations
 local dwell = run_timer()
-assert(dwell > 2000 and dwell < 4000, "a page of about 35 characters stays 0.8 s + 35 / 17 s, not a fixed 2 s")
+eq(dwell, 15000, "two pages share one 30-second slot")
 assert(invalidations > before, "a page change redraws")
 on_draw(C, g)
 assert(screen():find("second line on the ticker", 1, true), "second page")
@@ -137,22 +139,24 @@ repeat
   runs = runs + 1
   on_draw(C, g)
 until screen():find("Fed & bitcoin", 1, true) or runs > 40
-assert(runs > 4 and runs <= 40, "the long headline repeats its pages before the cycle starts over")
+eq(runs, 1, "no repeated pages")
 assert(not screen():find("Second headline", 1, true), "back at the newest headline after the passes")
 assert(not screen():find("1/2", 1, true) and not screen():find("%d/%d"), "no position counter")
 eq(pending_timers(), 1, "and it keeps rolling")
 
--- Every active source follows the selected auto-refresh interval.
+-- Only prices need a refresh after one minute.
+before = invalidations
 reset_hits(); epoch = epoch + 60
 on_tick(C, 60000)
+eq(invalidations, before + 1, "one price redraw")
 eq(hits.binance, 1, "binance on tick")
-eq(hits.global, 1, "global on tick")
-eq(hits.alternative, 1, "fng on tick")
-eq(hits.klines, 5, "trend and chart on tick")
-eq(hits.coindesk, 1, "news on tick")
+eq(hits.global, nil, "global waits")
+eq(hits.alternative, nil, "fng waits")
+eq(hits.klines, nil, "trend and chart wait")
+eq(hits.coindesk, nil, "news waits")
 eq(hits.markets, nil, "unselected xmr remains inactive")
 on_draw(C, g)
-assert(screen():find("Refreshed at 2026-12-03 09:06", 1, true), "global freshness follows the auto tick")
+assert(screen():find("Refreshed at 2026-12-03 09:05", 1, true), "global timestamp remains accurate")
 eq(pending_timers(), 1, "an unchanged cycle keeps its timer")
 assert(screen():find("Fed & bitcoin", 1, true), "and its place")
 assert(not screen():find("CoinGecko", 1, true), "global source label hidden after loading")
@@ -179,8 +183,10 @@ eq(hits.binance, nil, "second backoff holds off the retry")
 
 -- manual refresh forces every source, ignoring backoff and intervals
 fail.binance = false
+before = invalidations
 reset_hits(); epoch = epoch + 20
 on_input(C, {type = "pointer", phase = "up", x = 400, y = 760})
+eq(invalidations, before + 1, "manual refresh draws once")
 eq(hits.binance, 1, "forced binance")
 eq(hits.klines, 5, "forced trend and chart")
 eq(hits.markets, nil, "unselected xmr is not forced")
@@ -221,12 +227,13 @@ local function press(key, gap)
   on_input(C, {type = "key", phase = "up", key = key})
 end
 
--- A failing feed keeps the last headlines and flags the problem on the bottom line.
+-- A failing feed keeps the last headlines without hiding the footer.
 fail.coindesk = true
-reset_hits(); epoch = epoch + 60
-on_tick(C, 60000)
+reset_hits(); epoch = epoch + 900
+on_tick(C, 900000)
 on_draw(C, g)
-assert(screen():find("News unavailable: HTTP 500", 1, true), "news error on the bottom line")
+eq(hits.coindesk, 1, "news due after 15 minutes")
+assert(not screen():find("News unavailable", 1, true), "cached news remains available")
 assert(screen():find("Fed & bitcoin", 1, true), "last headlines kept")
 fail.coindesk = false
 reset_hits(); epoch = epoch + 20
@@ -242,8 +249,8 @@ news_body = feed({
   {title = "Fed &amp; bitcoin: calm before the storm", pub = "Thu, 03 Dec 2026 08:30:00 +0000"},
   {title = "Second headline that is long enough to need a second line on the ticker", pub = "Thu, 03 Dec 2026 07:00:00 +0000"},
 })
-epoch = epoch + 60
-on_tick(C, 60000)
+epoch = epoch + 900
+on_tick(C, 900000)
 on_draw(C, g)
 assert(screen():find("Second headline", 1, true) and not screen():find("brand new", 1, true), "cycle of three continues at the headline it was on")
 
@@ -254,8 +261,8 @@ for i = 1, 12 do
     summary = string.rep("Summary words for item " .. i .. ". ", 8), author = "Cy Reporter", cats = "<category>Markets</category>"}
 end
 news_body = feed(items)
-epoch = epoch + 60
-on_tick(C, 60000)
+epoch = epoch + 900
+on_tick(C, 900000)
 on_draw(C, g)
 assert(screen():find("Headline number 01", 1, true), "the newest of the twelve")
 eq(run_timer(), 12000, "the cycle is the newest five, 60 s / 5 each")
@@ -329,8 +336,8 @@ assert(screen():find("MARKET WATCH", 1, true), "OK closes the reader")
 
 -- Restore the small feed for the remaining checks.
 news_body = feed({{title = "Fed &amp; bitcoin: calm before the storm", pub = "Thu, 03 Dec 2026 08:30:00 +0000"}})
-epoch = epoch + 60
-on_tick(C, 60000)
+epoch = epoch + 900
+on_tick(C, 900000)
 
 -- Select DOGE for the fourth row and restore the persisted selection on restart.
 on_input(C, {type = "pointer", phase = "up", x = 45, y = 316})
@@ -435,4 +442,43 @@ assert(screen():find("Page 1/4", 1, true), "double up turns to the previous page
 press("ok")
 eq(saved_prefs.assets[1], "XMRUSDT", "double up focuses the previous page's last row")
 
+fail.coindesk = 429
+reset_hits(); epoch = epoch + 900
+on_tick(C, 900000)
+eq(hits.coindesk, 1, "rate limited")
+reset_hits(); epoch = epoch + 1799
+on_input(C, {type = "pointer", phase = "up", x = 400, y = 760})
+eq(hits.coindesk, nil, "manual refresh respects rate limit")
+eq(hits.theblock, nil, "no immediate fallback")
+on_draw(C, g)
+assert(screen():find("Fed & bitcoin", 1, true) and not screen():find("News unavailable", 1, true))
+news_body = feed({{title = "A fresh headline after the rate limit", pub = "Thu, 03 Dec 2026 10:00:00 +0000"}})
+epoch = epoch + 1
+on_tick(C, 60000)
+eq(hits.theblock, 1, "alternate feed at 30 minutes")
+on_draw(C, g)
+assert(screen():find("A fresh headline", 1, true), "ticker recovers")
+fail.coindesk = false
+epoch = epoch + 900
+on_tick(C, 900000)
+eq(hits.coindesk, 1, "return to primary after recovery")
+local selected, attempts = false, 0
+C.lockscreen = {
+  is_default = function() return selected end,
+  set_default = function() attempts = attempts + 1; selected = attempts > 1 end,
+  clear_default = function() selected = false end,
+}
+local function tap_lock()
+  on_input(C, {type="pointer", phase="up", x=250, y=766})
+  on_draw(C, g)
+end
+tap_lock()
+assert(screen():find("LOCK ON", 1, true), "cancel keeps original selection")
+tap_lock()
+assert(selected and screen():find("LOCK OFF", 1, true), "lock enabled")
+tap_lock()
+assert(not selected and screen():find("LOCK ON", 1, true), "lock cleared")
+C.lockscreen = nil
+tap_lock()
+assert(screen():find("Check firmware", 1, true), "unsupported host")
 print("test_app: ok")

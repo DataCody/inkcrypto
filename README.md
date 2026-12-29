@@ -19,26 +19,26 @@ An e-ink cryptocurrency dashboard for the Xteink X4 Pro running XTOS Licorice. I
 - **Fear & Greed:** the latest index value and classification.
 - **BTC range:** the 24-hour high and low, with a marker at the current price.
 - **Selectable chart:** tap its asset name to open the same asset picker used by the watchlist. The selection is saved independently. Tap 1H, 1D, or 1Y to change the interval; chart data is cached separately per asset and interval. The 1H and 1D views show the most recent 48 hourly or daily candles. The 1Y view fetches 365 daily candles and groups them in batches of up to seven; its boundaries follow daily candles rather than an exact rolling calendar year. Volume bars are hollow for rising or unchanged candles and filled for falling candles.
-- **News:** one line under the market-cap strip rolls through today's [CoinDesk](https://www.coindesk.com/) headlines. A page stays on screen for 0.8 s plus its characters at 17 per second (at least 2 s), following Netflix's reading-speed limit for subtitles. The cycle takes the newest five headlines (about a minute for a full round), so a new headline shows up within a minute; a longer title is split into one-line pages that repeat until the next headline is due, and nothing is cut short. Tap the line (or focus it with the side keys and press OK) to open a scrollable page of all of today's headlines, each with its time, author, section, and summary. Scroll by swiping, with the bar on the right edge, with UP / DOWN, or with the Up / Down keys; BACK or OK closes it. Rolling stops in manual mode and while a page is open. Each page change redraws the screen, so expect up to 30 extra partial refreshes a minute and a full-screen flash about every minute. Low-quality items are filtered out (live blogs, sponsored posts, press releases, opinion, podcasts, videos, very short titles, near-duplicates). A CoinGecko status message replaces the line while that source has a problem. The feed carries only the newest 25 items and a short summary, not the article text (CoinDesk blocks automated article requests), and its roughly 31 KB size has been checked in the simulator only, not yet on a device.
-- **Refresh and cache:** choose manual, one-minute, or five-minute refresh intervals for all active data using the bottom-left button; tap REFRESH or press OK when no key target is focused to request a refresh. Data and preferences are stored locally so the last available data can be shown at startup.
+- **News:** After either news feed returns HTTP 429, all news requests pause for 30 minutes, including manual and lock-screen refreshes. Cached headlines remain available. The next refresh tries the other feed. One line under the market-cap strip rolls through today's [CoinDesk](https://www.coindesk.com/) headlines. Each cycle shows up to five recent headlines. Each page appears once per cycle for at least six seconds. Tap the line (or focus it with the side keys and press OK) to open a scrollable page of all of today's headlines, each with its time, author, section, and summary. Scroll by swiping, with the bar on the right edge, with UP / DOWN, or with the Up / Down keys; BACK or OK closes it. Rolling stops in manual mode and while a page is open. Each batch of network requests triggers one redraw when it finishes. The firmware may still perform full refreshes. Low-quality items are filtered out (live blogs, sponsored posts, press releases, opinion, podcasts, videos, very short titles, near-duplicates). A CoinGecko status message replaces the line while that source has a problem. The feed carries only the newest 25 items and a short summary, not the article text (CoinDesk blocks automated article requests), and its roughly 31 KB size has been checked in the simulator only, not yet on a device.
+- **Refresh and cache:** choose manual, one-minute, or five-minute refresh intervals for prices using the bottom-left button; tap REFRESH or press OK when no key target is focused to request a refresh. Data and preferences are stored locally so the last available data can be shown at startup.
 - **Lock screen:** when the device locks or sleeps the app is closed, so nothing rolls and nothing is fetched; unlocking starts it again with an immediate refresh. The app also declares a lock screen (`lockscreen.lua`): on each lock-screen wake it refreshes prices, global stats, Fear & Greed and headlines when the host allows the network (it does not when the battery is low or Wi-Fi keeps failing), then draws the dashboard from the cache with a "LOCKED" note in place of the buttons. Wakes follow the auto-refresh choice (every 1 or 5 minutes; hourly with no refreshing in manual mode); the host never wakes more often than every 30 seconds. Trends and the chart are not refreshed while locked. The app cannot lock the device after idle time itself: that is the system's setting, and the app does not read it. The lock screen has been tested in the simulator only, so battery use and the manifest entry are unverified on a device.
 - **Side-key navigation:** press Up/Down to focus the dashboard's tappable controls and OK to activate one. In an asset picker, Up/Down moves through assets. Quickly pressing the same direction twice or pressing past the first or last row changes page when available. OK selects the focused asset.
 
-The dotted line in each watchlist trend marks the current price. The header clock is read from the device clock when the screen redraws; it is not a continuously running clock and the app does not report its time zone. The footer's `Refreshed at` timestamp is the last successful global-stat update and follows the selected auto-refresh interval. An error message replaces the timestamp when a source reports an error.
+The dotted line in each watchlist trend marks the current price. The header clock is read from the device clock when the screen redraws; it is not a continuously running clock and the app does not report its time zone. The footer's `Refreshed at` timestamp is the last successful global-stat update and normally updates every five minutes. An error message replaces the timestamp when a source reports an error.
 
 ## Data sources
 
 | Data | Source | Normal refresh |
 | --- | --- | --- |
 | Selected Binance assets and BTC 24-hour range | Binance public ticker API, quoted in USDT | Manual / 1 minute (default) / 5 minutes |
-| Binance asset trends and selected asset candles, except XMR | Binance klines | Selected interval |
-| XMR chart candles and volume | Kraken XMR/USD OHLC | Selected interval |
+| Binance asset trends and selected asset candles, except XMR | Binance klines | 5 minutes |
+| XMR chart candles and volume | Kraken XMR/USD OHLC | 5 minutes |
 | XMR price and trend, when selected | CoinGecko markets | Selected interval |
-| Global market cap, volume, and BTC dominance | CoinGecko global | Selected interval |
-| Fear & Greed Index | Alternative.me | Selected interval |
-| Today's headlines and summaries | CoinDesk RSS | Selected interval |
+| Global market cap, volume, and BTC dominance | CoinGecko global | 5 minutes |
+| Fear & Greed Index | Alternative.me | 1 hour |
+| Today's headlines and summaries | CoinDesk / The Block RSS | 15 minutes awake, 30 minutes locked |
 
-All active sources refresh on each selected auto-refresh tick; in manual mode, automatic ticks are disabled. Each tick fans out to multiple serialized HTTP requests, including one trend request per watchlist symbol. When a request fails, the app retains available cached data and retries with exponential backoff, starting at one minute and capped at 15 minutes. Manual refresh bypasses normal intervals and backoff, subject to a 10-second per-source minimum. Binance USDT prices are used as an approximation of USD. XMR watchlist data comes from CoinGecko while its chart uses Kraken XMR/USD, so prices may differ.
+Each tick checks which sources are due; in manual mode, automatic ticks are disabled. Each tick fans out to multiple serialized HTTP requests, including one trend request per watchlist symbol. When a request fails, the app retains available cached data and retries with exponential backoff, starting at one minute and capped at 15 minutes. Manual refresh bypasses normal intervals and backoff, subject to a 10-second per-source minimum and the news cooldown. Binance USDT prices are used as an approximation of USD. XMR watchlist data comes from CoinGecko while its chart uses Kraken XMR/USD, so prices may differ.
 
 ## Try it in the simulator
 
@@ -68,7 +68,7 @@ git clone https://github.com/omer-faruq-xteink/touch-licorice-apps.git
 cd touch-licorice-apps
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip cryptography
+python -m pip install --upgrade pip cryptography Pillow
 cp -R /path/to/inkcrypto ./apps/inkcrypto
 python apps/inkcrypto/bundle.py
 python xtpack.py apps/inkcrypto
@@ -77,6 +77,8 @@ python xtpack.py apps/inkcrypto
 Find the resulting `.xtapp` under `dist/`, subject to the packer's output. Copy it to the SD card in USB mode, safely eject the device, then open the file in **All Files** to install it. The app can then be opened from **Ink App**. The Chinese guide includes additional device-menu notes.
 
 The device build and installation flow have not yet been verified on physical hardware. In particular, check layout, refresh behavior, network access, and firmware compatibility on your device.
+
+Tap **LOCK ON** in the bottom center and confirm the system prompt. **LOCK OFF** clears the selection. A short power-button press puts the reader to sleep. The dashboard shows **LOCKED** during sleep.
 
 ## CoinGecko API key
 

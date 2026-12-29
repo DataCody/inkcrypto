@@ -46,6 +46,7 @@ eq(no_net, "network API unavailable", "no net")
 
 -- Requests are serialised: the host refuses a second one while one is in flight
 local pending, order, refused = {}, {}, 0
+local batch_draws = 0
 local C2 = {
   net = {
     keep_wifi = function() end,
@@ -55,17 +56,55 @@ local C2 = {
     end,
   },
   json = {decode = function() return {ok = true} end},
-  invalidate = function() end,
+  invalidate = function() batch_draws = batch_draws + 1 end,
 }
 for _, name in ipairs({"a", "b", "c"}) do
   Api.request_json(C2, name, nil, function(data, err) order[#order + 1] = name .. (data and ":ok" or ":" .. tostring(err)) end)
 end
 eq(#pending, 1, "only one request in flight")
 for _ = 1, 3 do
+  eq(batch_draws, 0, "no intermediate redraw")
   local p = table.remove(pending, 1)
   p.cb(nil, {status = 200, body = "{}"})
 end
 eq(table.concat(order, ","), "a:ok,b:ok,c:ok", "queued requests complete in order")
+eq(batch_draws, 1, "one redraw after all asynchronous responses")
 eq(refused, 0, "host never saw a concurrent request")
 
+-- A rate-limited feed may have no body. Remember the cooldown across hosts.
+local now, files, urls, status = 10000, {}, {}, 429
+local function news()
+  local result
+  local host = {
+    clock = {now = function() return {epoch_sec = now} end},
+    storage = {
+      read = function(_, k) return files[k] end,
+      write = function(_, k, v) files[k] = v end,
+    },
+    net = {
+      keep_wifi = function() end,
+      request = function(_, req, cb)
+        local primary = req.url:find("coindesk", 1, true)
+        urls[#urls+1] = req.url
+        if primary then cb(nil, {status = status})
+        else cb(nil, {status = 200, body = "<rss/>"}) end
+      end,
+    },
+  }
+  Api.fetch_news(host, function(body, err) result = body or err end)
+  return result
+end
+eq(news(), "HTTP 429", "no immediate fallback")
+eq(#urls, 1, "one request only")
+now = now + 1799
+Api = dofile("src/api.lua")
+eq(news(), "HTTP 429", "pause survives restart")
+eq(#urls, 1, "both feeds paused")
+now = now + 1
+eq(news(), "<rss/>", "backup at expiry")
+assert(urls[2]:find("theblock.co", 1, true))
+for name, sec in pairs({global=300, chart_BTCUSDT_1h=300, trend=300, fng=3600, news=900}) do
+  eq(Api.due(name, 100, 99+sec), false, name .. " not yet due")
+  eq(Api.due(name, 100, 100+sec), true, name .. " due")
+end
 print("test_api: ok")

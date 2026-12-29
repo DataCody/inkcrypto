@@ -20,7 +20,7 @@
 --   fng     Alternative.me              Fear & Greed
 --   news    CoinDesk RSS                headlines: today's roll in one line under the market strip,
 --                                       all of them (with summaries) are in the reader page
--- All active sources follow the user's auto-refresh interval; failures use backoff.
+-- The host tick checks each source independently; failures use backoff.
 --
 -- Each source is independent: a failure marks only its own block "cached" /
 -- "unavailable" and keeps the last good data. Failed sources retry with backoff.
@@ -174,6 +174,7 @@ end
 
 local function advance_ticker()
   ticker.timer = nil
+  if Api.busy() then return schedule_ticker() end
   local before = ticker_step()
   ticker.idx = ticker.idx % math.max(#ticker.plan.steps, 1) + 1
   local after = ticker_step()
@@ -217,7 +218,7 @@ local function rebuild_ticker()
 end
 
 -- A chart is fetched again on selection only when this old.
-local CHART_STALE_SEC = 1800
+local CHART_STALE_SEC = 300
 
 -- What each source does. fetch(done) starts the request; apply(data) stores the
 -- parsed result and returns true, or returns false and a reason.
@@ -279,7 +280,7 @@ local SOURCES = {
 }
 
 SOURCES.news = {
-  fetch = function(done) Api.fetch_news(C, done) end,
+  fetch = function(done) Api.fetch_news(C, done, state.src.news.last_ok) end,
   apply = function(body)
     local items = News.parse_rss(body, News.COUNT)
     if not items then return false, "no headlines" end
@@ -322,14 +323,17 @@ end
 local function fetch(name)
   local s, def = state.src[name], SOURCES[name]
   if s.busy then return end
+  if name == "news" and now_sec() < s.next_try and s.paused then return end
+  s.paused = false
   s.busy = true
   s.last_try = now_sec()
-  def.fetch(function(data, err)
+  def.fetch(function(data, err, retry_at)
     s.busy = false
     local applied, reason = false, err
     if data then applied, reason = def.apply(data) end
     if applied then
       s.fails = 0
+      s.started_ok = s.last_try
       s.next_try = 0
       s.session_ok = true
       s.last_ok = now_sec()
@@ -340,9 +344,19 @@ local function fetch(name)
     else
       s.fails = s.fails + 1
       s.next_try = now_sec() + Api.backoff_sec(s.fails)
-      s.error = def.fail .. tostring(reason)
+      if name == "news" then
+        -- A shared, persisted deadline controls 429 retries, not exponential backoff.
+        if reason == "HTTP 429" and retry_at then
+          s.paused, s.next_try = true, retry_at
+        end
+        s.error = nil
+        if #state.news == 0 then
+          s.error = reason == "HTTP 429" and "News paused (429)" or def.fail .. tostring(reason)
+        end
+      else
+        s.error = def.fail .. tostring(reason)
+      end
     end
-    invalidate()
     if pending_assets[name] then
       pending_assets[name] = nil
       fetch(name)
@@ -368,11 +382,12 @@ local function is_due(name, now)
   if s.last_ok == 0 then return now >= s.next_try end   -- never succeeded: keep trying, with backoff
   if now == 0 then return name == "market" end          -- clock unavailable: only the tick-driven source can run
   if now < s.next_try then return false end
-  return true
+  -- Measure from dispatch so request latency does not cost an extra tick.
+  return Api.due(name, s.started_ok or s.last_ok, now, false)
 end
 
 -- Host tick: fetch whatever is due.
-local function refresh_due()
+local function enqueue_due()
   local now = now_sec()
   for _, name in ipairs(active_sources()) do
     if is_due(name, now) then fetch(name) end
@@ -380,12 +395,20 @@ local function refresh_due()
 end
 
 -- Manual refresh: fetch every source once, ignoring intervals and backoff.
-local function refresh_all()
+local function enqueue_all()
   local now = now_sec()
   for _, name in ipairs(active_sources()) do
     local s = state.src[name]
     if not (now > 0 and now - s.last_try < MANUAL_MIN_GAP_SEC) then fetch(name) end
   end
+end
+
+local function refresh_due()
+  Api.batch(C, enqueue_due)
+end
+
+local function refresh_all()
+  Api.batch(C, enqueue_all)
 end
 
 local function refresh_option()
@@ -428,6 +451,7 @@ local function dashboard_targets()
   targets[#targets + 1] = "chart_asset"
   for _, tf in ipairs(Market.TIMEFRAMES) do targets[#targets + 1] = "tf:" .. tf end
   targets[#targets + 1] = "interval"
+  targets[#targets + 1] = "lock"
   targets[#targets + 1] = "refresh"
   return targets
 end
@@ -563,6 +587,22 @@ local function reader_input(ev)
   elseif action == "line_down" then scroll_reader(READER_KEY_STEP) end
 end
 
+-- Read the firmware's selection. A confirmation prompt can be cancelled.
+local function lock_selected()
+  local ok, selected = pcall(function() return C.lockscreen:is_default() end)
+  return ok and selected == true
+end
+
+local function toggle_lock()
+  local ok, result, err = pcall(function()
+    if lock_selected() then return C.lockscreen:clear_default() end
+    return C.lockscreen:set_default()
+  end)
+  if not ok or result == false or (result == nil and err) then
+    state.status = "Lock screen unavailable. Check firmware."
+  end
+end
+
 -- Run one semantic dashboard action. Pointer and keyboard activation share this
 -- path so their observable behaviour remains identical.
 local function activate_target(hit)
@@ -570,6 +610,8 @@ local function activate_target(hit)
     if #state.news > 0 then open_reader() end
   elseif hit == "refresh" then
     refresh_all()
+  elseif hit == "lock" then
+    toggle_lock()
   elseif hit == "interval" then
     cycle_refresh()
   elseif hit then
@@ -594,6 +636,7 @@ local function build_view()
   local show_xmr = false
   for _, symbol in ipairs(prefs.assets) do if symbol == Market.XMR_SYMBOL then show_xmr = true end end
   return {
+    lock_label = lock_selected() and "LOCK OFF" or "LOCK ON",
     refresh_label = select(2, refresh_option()).label,
     error = state.status or first_error(),
     clock = clock_text(),
@@ -662,16 +705,19 @@ end
 -- keys move a visible focus and OK activates it.
 -- Returns true to mark the event handled.
 function on_input(c, ev)
+  local redraw = false
   state.status = nil
   local ok, err = pcall(function()
     if type(ev) ~= "table" then return end
     if reading then
       if (ev.type == "pointer" and ev.phase == "up") or (ev.type == "key" and ev.phase ~= "up" and ev.phase ~= "repeat") then
+        redraw = true
         reader_input(ev)
       end
       return
     end
     if ev.type == "pointer" and ev.phase == "up" then
+      redraw = true
       focus = nil
       last_picker_press = nil
       local x, y = tonumber(ev.x) or 0, tonumber(ev.y) or 0
@@ -692,7 +738,9 @@ function on_input(c, ev)
         end
         return
       end
-      activate_target(Renderer.hit_test(x, y))
+      local hit = Renderer.hit_test(x, y)
+      redraw = hit ~= "refresh"
+      activate_target(hit)
     elseif ev.type == "key" then
       local key = ev.key
       if ev.phase == "repeat" then return end
@@ -703,6 +751,7 @@ function on_input(c, ev)
         end
         return
       end
+      redraw = true
       if selecting then
         if key == "up" then
           move_picker_focus(c, -1)
@@ -716,12 +765,13 @@ function on_input(c, ev)
       elseif key == "down" then
         move_dashboard_focus(1)
       elseif key == "ok" then
+        redraw = focus ~= nil and focus ~= "refresh"
         if focus then activate_target(focus) else refresh_all() end
       end
     end
   end)
   if not ok then state.status = "Input error: " .. tostring(err) end
-  pcall(function() c:invalidate() end)
+  if not ok or redraw then invalidate() end
   return true
 end
 

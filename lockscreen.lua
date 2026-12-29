@@ -32,6 +32,7 @@ local COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
 local COINGECKO_XMR_URL = "https://api.coingecko.com/api/v3/coins/markets"
   .. "?vs_currency=usd&ids=monero&price_change_percentage=24h&sparkline=true"
 local FNG_URL = "https://api.alternative.me/fng/?limit=1"
+local BACKUP_URL = "https://www.theblock.co/rss.xml"
 local NEWS_URL = "https://www.coindesk.com/arc/outboundfeeds/rss/"
 
 -- Percent-encode everything except unreserved URL characters.
@@ -62,20 +63,36 @@ local function epoch(C)
 end
 
 local start_next
+local batching = false
+
+-- Queue the entire refresh before dispatch, even on synchronous hosts.
+function M.batch(C, fn)
+  batching = true
+  local ok, err = pcall(fn)
+  batching = false
+  start_next(C)
+  if not ok then error(err, 0) end
+end
+
+function M.busy()
+  return inflight or #queue > 0
+end
 
 -- Perform one queued request. Its completion starts the next one.
 local function run(C, job)
   local finished = false
-  -- Runs once per request, whatever happens: hands the outcome to `done`, asks the
-  -- host to redraw, then starts the next queued request.
+  -- Repaint once when the serialized queue drains, including on errors.
   local function complete(data, err, body)
     if finished then return end
     finished = true
     inflight = false
     local ok, e = pcall(job.done, data, err, body)
     if not ok then pcall(job.done, nil, tostring(e)) end
-    pcall(function() C:invalidate() end)
-    start_next(C)
+    if M.busy() then
+      start_next(C)
+    else
+      pcall(function() C:invalidate() end)
+    end
   end
 
   local ok, req_err = pcall(function()
@@ -87,11 +104,12 @@ local function run(C, job)
       timeout_ms = TIMEOUT_MS,
     }, function(_ctx, resp)
       local ok2, data, derr, body = pcall(function()
-        if type(resp) ~= "table" or type(resp.body) ~= "string" then
+        if type(resp) ~= "table" then
           return nil, "empty response"
         end
         local code = tonumber(resp.status or resp.code)
         if code and (code < 200 or code >= 300) then return nil, "HTTP " .. tostring(code) end
+        if type(resp.body) ~= "string" then return nil, "empty response" end
         if job.text then return resp.body, nil, resp.body end
         local decoded = C.json:decode(resp.body)
         if type(decoded) ~= "table" then return nil, "invalid JSON" end
@@ -110,7 +128,7 @@ local function run(C, job)
 end
 
 start_next = function(C)
-  if #queue == 0 then return end
+  if batching or #queue == 0 then return end
   if inflight and epoch(C) - inflight_since < STALE_SEC then return end
   inflight = true
   inflight_since = epoch(C)
@@ -120,7 +138,7 @@ end
 -- GET `url` and decode the body as JSON (or, with `text`, hand it back undecoded),
 -- queued behind any request in flight.
 -- Calls done(decoded, nil, raw_body) on success or done(nil, reason) on failure,
--- then asks the host to redraw. Never raises.
+-- then asks the host to redraw once the queue drains. Never raises.
 function M.request_json(C, url, headers, done, text)
   if not C or not C.net then
     done(nil, "network API unavailable")
@@ -182,9 +200,46 @@ function M.fetch_fng(C, done)
   M.request_json(C, FNG_URL, {["User-Agent"] = USER_AGENT}, done)
 end
 
--- Headlines feed as raw RSS text (not JSON): done(body) or done(nil, reason).
-function M.fetch_news(C, done)
-  M.request_json(C, NEWS_URL, {["User-Agent"] = USER_AGENT}, done, true)
+-- Minimum automatic intervals. The host tick still controls price updates.
+function M.due(name, last, now, locked)
+  if not last or last <= 0 or now < last then return true end
+  local interval = 0
+  if name == "news" then interval = locked and 1800 or 900
+  elseif name == "fng" then interval = 3600
+  elseif name == "global" or name == "trend" or name:match("^chart_") then interval = 300 end
+  return now - last >= interval
+end
+
+-- A 429 pauses ALL news requests, including manual refresh and lock-screen wakes.
+-- Keep the previous version's timestamps so an upgrade respects an existing pause.
+local limited = {}
+local function limited_at(C, file)
+  local ok, saved = pcall(function() return C.storage:read(file) end)
+  return math.max(limited[file] or 0, ok and tonumber(saved) or 0)
+end
+
+function M.fetch_news(C, done, last_ok)
+  local now = epoch(C)
+  local primary = limited_at(C, "coindesk_429.txt")
+  local backup = limited_at(C, "theblock_429.txt")
+  local latest = math.max(primary, backup)
+  if latest > 0 and now >= latest and now - latest < 1800 then
+    return done(nil, "HTTP 429", latest + 1800)
+  end
+  -- Try the other feed only after the pause. Resume CoinDesk after recovery.
+  local alternate = primary > backup and primary > (last_ok or 0) and now >= primary
+  local file = alternate and "theblock_429.txt" or "coindesk_429.txt"
+  M.request_json(C, alternate and BACKUP_URL or NEWS_URL, nil, function(body, err)
+    if err == "HTTP 429" then
+      local t = epoch(C)
+      if t > 0 then
+        limited[file] = t
+        pcall(function() C.storage:write(file, tostring(t)) end)
+        return done(nil, err, t + 1800)
+      end
+    end
+    done(body, err)
+  end, true)
 end
 
 -- Seconds to wait before retrying a source after `fails` consecutive failures:
@@ -736,7 +791,7 @@ end
 -- adults); the 0.8 s allowance is an estimate for the e-ink refresh, not a measured value.
 M.READ_CPS = 17
 M.PAGE_OVERHEAD_SEC = 0.8
-M.MIN_PAGE_SEC = 2
+M.MIN_PAGE_SEC = 6
 
 function M.page_seconds(text)
   return math.max(M.MIN_PAGE_SEC, M.PAGE_OVERHEAD_SEC + #text / M.READ_CPS)
@@ -745,9 +800,8 @@ end
 -- Rolling plan for the ticker line. `page_secs[i]` lists how long each one-line page of
 -- headline i (newest first) must stay (see page_seconds). The cycle takes the newest headlines
 -- whose single pass (all their pages once) adds up to at most `cycle_sec` (at least one, at most
--- `max_items` when given), gives each the same slot of cycle_sec / K, and fills it: a one-page
--- headline stays put; a longer one repeats its pages in whole passes (at least one), and the
--- last page stays on for what is left of the slot.
+-- `max_items` when given). Spread the slot over one pass, avoiding repeated
+-- page flips on the e-ink display.
 -- Returns {k = K, steps = {{item, page, sec}, ...}}; the steps repeat from the start.
 function M.plan_cycle(page_secs, cycle_sec, max_items)
   local function pass_sec(i)
@@ -767,20 +821,10 @@ function M.plan_cycle(page_secs, cycle_sec, max_items)
   local slot = cycle_sec / k
   for i = 1, k do
     local pages = page_secs[i]
-    local first, used = #steps + 1, 0
-    if #pages <= 1 then
-      steps[#steps + 1] = {item = i, page = 1, sec = slot}
-      used = slot
-    else
-      local pass = pass_sec(i)
-      for _ = 1, math.max(1, math.floor(slot / pass + 0.5)) do
-        for page, sec in ipairs(pages) do
-          steps[#steps + 1] = {item = i, page = page, sec = sec}
-          used = used + sec
-        end
-      end
+    local extra = math.max(0, slot - pass_sec(i)) / #pages
+    for page, sec in ipairs(pages) do
+      steps[#steps + 1] = {item = i, page = page, sec = sec + extra}
     end
-    if used < slot then steps[#steps].sec = steps[#steps].sec + (slot - used) end
   end
   return {k = k, steps = steps}
 end
@@ -838,7 +882,7 @@ local LEFT, RIGHT = 18, 462
 -- part refreshes and the left part cycles the auto-refresh interval. Chart tabs sit
 -- on the chart title row.
 local BUTTON_MIN_Y = 745
-local REFRESH_MIN_X = 240
+local LOCK_MIN_X, REFRESH_MIN_X = 178, 327
 local TAB_Y, TAB_H, TAB_W, TAB_GAP = 514, 28, 44, 4
 
 -- Tabs right-aligned on the title row, one per chart timeframe.
@@ -861,7 +905,7 @@ function M.hit_test(x, y)
     return "asset:" .. (math.floor((y - 198) / 36) + 1)
   end
   if y >= BUTTON_MIN_Y then
-    return x >= REFRESH_MIN_X and "refresh" or "interval"
+    return x >= REFRESH_MIN_X and "refresh" or x >= LOCK_MIN_X and "lock" or "interval"
   end
   if y >= TAB_Y - 4 and y <= TAB_Y + TAB_H + 4 and x >= TABS[1].x - TAB_GAP then
     for _, tab in ipairs(TABS) do
@@ -1278,16 +1322,19 @@ local function draw_button(ui, x, y, w, h, label)
   ui.g:rect(x, y, w, h)
   ui.g:line(x + 2, y + h + 1, x + w + 1, y + h + 1)
   ui.g:line(x + w + 1, y + 2, x + w + 1, y + h + 1)
-  text_center(ui, x + w / 2, y + 4, label, "medium")
+  -- Leave room for the inset focus frame and device font differences.
+  local compact = text_width(ui, label, "medium") > w - 16
+  text_center(ui, x + w / 2, y + (compact and 6 or 4), label, compact and "small" or "medium")
 end
 
 local BUTTON_Y, BUTTON_H = 752, 30
-local LEFT_BUTTON_W = 212
-local RIGHT_BUTTON_X = 250
+local LEFT_BUTTON_W = 156
+local LOCK_X, LOCK_W = 184, 136
+local RIGHT_BUTTON_X = 332
 
 local function draw_footer(ui, state, view)
   rule(ui, 724)
-  -- Update line: the global-stats stamp, refreshed on each auto-refresh tick.
+  -- Update line: the last successful global-stats update.
   if view.error then
     text(ui, LEFT, 728, view.error, "small")
   else
@@ -1298,6 +1345,7 @@ local function draw_footer(ui, state, view)
     return
   end
   draw_button(ui, LEFT, BUTTON_Y, LEFT_BUTTON_W, BUTTON_H, view.refresh_label)
+  draw_button(ui, LOCK_X, BUTTON_Y, LOCK_W, BUTTON_H, view.lock_label or "LOCK ON")
   draw_button(ui, RIGHT_BUTTON_X, BUTTON_Y, RIGHT - RIGHT_BUTTON_X, BUTTON_H, "REFRESH")
 end
 
@@ -1331,6 +1379,8 @@ local function draw_focus(ui, view)
     focus_frame(ui, LEFT - 2, TAB_Y - 2, 114, TAB_H + 4)
   elseif hit == "interval" then
     focus_frame(ui, LEFT - 2, BUTTON_Y - 2, LEFT_BUTTON_W + 4, BUTTON_H + 4)
+  elseif hit == "lock" then
+    focus_frame(ui, LOCK_X - 2, BUTTON_Y - 2, LOCK_W + 4, BUTTON_H + 4)
   elseif hit == "refresh" then
     focus_frame(ui, RIGHT_BUTTON_X - 2, BUTTON_Y - 2, RIGHT - RIGHT_BUTTON_X + 4, BUTTON_H + 4)
   end
@@ -1649,18 +1699,31 @@ local function refresh(prefs)
       for symbol, quote in pairs(quotes) do cache.market[symbol] = quote end
     end)
   end)
-  Api.fetch_global(C, Storage.read_cg_key(C), function(data)
-    local parsed = data and Indicators.parse_global(data)
-    if parsed then patch("global", function(cache) cache.global_stats = parsed end) end
-  end)
-  Api.fetch_fng(C, function(data)
-    local parsed = data and Indicators.parse_fng(data)
-    if parsed then patch("fng", function(cache) cache.sentiment = parsed end) end
-  end)
-  Api.fetch_news(C, function(body)
-    local items = body and News.parse_rss(body, News.COUNT)
-    if items then patch("news", function(cache) cache.news = items end) end
-  end)
+  local state = {src = {global = {}, fng = {}, news = {}}}
+  Storage.load_cache(C, state)
+  local t = clock_now()
+  local now = t and tonumber(t.epoch_sec) or 0
+  local function due(name)
+    return Api.due(name, state.src[name].last_ok, now, true)
+  end
+  if due("global") then
+    Api.fetch_global(C, Storage.read_cg_key(C), function(data)
+      local parsed = data and Indicators.parse_global(data)
+      if parsed then patch("global", function(cache) cache.global_stats = parsed end) end
+    end)
+  end
+  if due("fng") then
+    Api.fetch_fng(C, function(data)
+      local parsed = data and Indicators.parse_fng(data)
+      if parsed then patch("fng", function(cache) cache.sentiment = parsed end) end
+    end)
+  end
+  if due("news") then
+    Api.fetch_news(C, function(body)
+      local items = body and News.parse_rss(body, News.COUNT)
+      if items then patch("news", function(cache) cache.news = items end) end
+    end, state.src.news.last_ok)
+  end
 end
 
 -- Host hook: a lock-screen session starts. Set the next wake and refresh when allowed.
@@ -1671,7 +1734,7 @@ function on_load(c)
     local manual = prefs.refresh_sec <= 0
     local interval = manual and MAX_INTERVAL_SEC or math.max(MIN_INTERVAL_SEC, math.min(MAX_INTERVAL_SEC, math.floor(prefs.refresh_sec)))
     pcall(function() C.lock:set_interval(interval) end)
-    if C.net and not manual then refresh(prefs) end
+    if C.net and not manual then Api.batch(C, function() refresh(prefs) end) end
   end)
 end
 
@@ -1703,5 +1766,5 @@ function on_draw(c, g)
     Renderer.draw(g, c.fonts, state, view)
   end)
   if not ok then pcall(Renderer.draw_error, g, c.fonts, err) end
-  pcall(function() c.lock:done() end)
+  if not Api.busy() then pcall(function() c.lock:done() end) end
 end

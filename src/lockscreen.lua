@@ -66,18 +66,31 @@ local function refresh(prefs)
       for symbol, quote in pairs(quotes) do cache.market[symbol] = quote end
     end)
   end)
-  Api.fetch_global(C, Storage.read_cg_key(C), function(data)
-    local parsed = data and Indicators.parse_global(data)
-    if parsed then patch("global", function(cache) cache.global_stats = parsed end) end
-  end)
-  Api.fetch_fng(C, function(data)
-    local parsed = data and Indicators.parse_fng(data)
-    if parsed then patch("fng", function(cache) cache.sentiment = parsed end) end
-  end)
-  Api.fetch_news(C, function(body)
-    local items = body and News.parse_rss(body, News.COUNT)
-    if items then patch("news", function(cache) cache.news = items end) end
-  end)
+  local state = {src = {global = {}, fng = {}, news = {}}}
+  Storage.load_cache(C, state)
+  local t = clock_now()
+  local now = t and tonumber(t.epoch_sec) or 0
+  local function due(name)
+    return Api.due(name, state.src[name].last_ok, now, true)
+  end
+  if due("global") then
+    Api.fetch_global(C, Storage.read_cg_key(C), function(data)
+      local parsed = data and Indicators.parse_global(data)
+      if parsed then patch("global", function(cache) cache.global_stats = parsed end) end
+    end)
+  end
+  if due("fng") then
+    Api.fetch_fng(C, function(data)
+      local parsed = data and Indicators.parse_fng(data)
+      if parsed then patch("fng", function(cache) cache.sentiment = parsed end) end
+    end)
+  end
+  if due("news") then
+    Api.fetch_news(C, function(body)
+      local items = body and News.parse_rss(body, News.COUNT)
+      if items then patch("news", function(cache) cache.news = items end) end
+    end, state.src.news.last_ok)
+  end
 end
 
 -- Host hook: a lock-screen session starts. Set the next wake and refresh when allowed.
@@ -88,7 +101,7 @@ function on_load(c)
     local manual = prefs.refresh_sec <= 0
     local interval = manual and MAX_INTERVAL_SEC or math.max(MIN_INTERVAL_SEC, math.min(MAX_INTERVAL_SEC, math.floor(prefs.refresh_sec)))
     pcall(function() C.lock:set_interval(interval) end)
-    if C.net and not manual then refresh(prefs) end
+    if C.net and not manual then Api.batch(C, function() refresh(prefs) end) end
   end)
 end
 
@@ -120,5 +133,5 @@ function on_draw(c, g)
     Renderer.draw(g, c.fonts, state, view)
   end)
   if not ok then pcall(Renderer.draw_error, g, c.fonts, err) end
-  pcall(function() c.lock:done() end)
+  if not Api.busy() then pcall(function() c.lock:done() end) end
 end

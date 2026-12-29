@@ -98,6 +98,18 @@ eq(interval, 60, "default interval")
 session({refresh_sec = 10})
 eq(interval, 30, "never below the host's 30 s")
 
+epoch = epoch + 900
+session({})
+eq(table.concat(requests, ","), "binance,global", "locked news waits longer")
+epoch = epoch + 900
+session({})
+eq(table.concat(requests, ","), "binance,global,coindesk", "locked news at 30 minutes")
+epoch = epoch + 1800
+files["coindesk_429.txt"] = tostring(epoch-100)
+session({})
+eq(table.concat(requests, ","), "binance,global,alternative", "lock respects foreground pause")
+assert(screen():find("Fed and bitcoin", 1, true), "cached headline during pause")
+
 -- The host gives no network (battery low, Wi-Fi unavailable): draw what is cached.
 C.net = nil
 session({refresh_sec = 60})

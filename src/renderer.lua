@@ -47,7 +47,7 @@ local LEFT, RIGHT = 18, 462
 -- part refreshes and the left part cycles the auto-refresh interval. Chart tabs sit
 -- on the chart title row.
 local BUTTON_MIN_Y = 745
-local REFRESH_MIN_X = 240
+local LOCK_MIN_X, REFRESH_MIN_X = 178, 327
 local TAB_Y, TAB_H, TAB_W, TAB_GAP = 514, 28, 44, 4
 
 -- Tabs right-aligned on the title row, one per chart timeframe.
@@ -70,7 +70,7 @@ function M.hit_test(x, y)
     return "asset:" .. (math.floor((y - 198) / 36) + 1)
   end
   if y >= BUTTON_MIN_Y then
-    return x >= REFRESH_MIN_X and "refresh" or "interval"
+    return x >= REFRESH_MIN_X and "refresh" or x >= LOCK_MIN_X and "lock" or "interval"
   end
   if y >= TAB_Y - 4 and y <= TAB_Y + TAB_H + 4 and x >= TABS[1].x - TAB_GAP then
     for _, tab in ipairs(TABS) do
@@ -487,16 +487,19 @@ local function draw_button(ui, x, y, w, h, label)
   ui.g:rect(x, y, w, h)
   ui.g:line(x + 2, y + h + 1, x + w + 1, y + h + 1)
   ui.g:line(x + w + 1, y + 2, x + w + 1, y + h + 1)
-  text_center(ui, x + w / 2, y + 4, label, "medium")
+  -- Leave room for the inset focus frame and device font differences.
+  local compact = text_width(ui, label, "medium") > w - 16
+  text_center(ui, x + w / 2, y + (compact and 6 or 4), label, compact and "small" or "medium")
 end
 
 local BUTTON_Y, BUTTON_H = 752, 30
-local LEFT_BUTTON_W = 212
-local RIGHT_BUTTON_X = 250
+local LEFT_BUTTON_W = 156
+local LOCK_X, LOCK_W = 184, 136
+local RIGHT_BUTTON_X = 332
 
 local function draw_footer(ui, state, view)
   rule(ui, 724)
-  -- Update line: the global-stats stamp, refreshed on each auto-refresh tick.
+  -- Update line: the last successful global-stats update.
   if view.error then
     text(ui, LEFT, 728, view.error, "small")
   else
@@ -507,6 +510,7 @@ local function draw_footer(ui, state, view)
     return
   end
   draw_button(ui, LEFT, BUTTON_Y, LEFT_BUTTON_W, BUTTON_H, view.refresh_label)
+  draw_button(ui, LOCK_X, BUTTON_Y, LOCK_W, BUTTON_H, view.lock_label or "LOCK ON")
   draw_button(ui, RIGHT_BUTTON_X, BUTTON_Y, RIGHT - RIGHT_BUTTON_X, BUTTON_H, "REFRESH")
 end
 
@@ -540,6 +544,8 @@ local function draw_focus(ui, view)
     focus_frame(ui, LEFT - 2, TAB_Y - 2, 114, TAB_H + 4)
   elseif hit == "interval" then
     focus_frame(ui, LEFT - 2, BUTTON_Y - 2, LEFT_BUTTON_W + 4, BUTTON_H + 4)
+  elseif hit == "lock" then
+    focus_frame(ui, LOCK_X - 2, BUTTON_Y - 2, LOCK_W + 4, BUTTON_H + 4)
   elseif hit == "refresh" then
     focus_frame(ui, RIGHT_BUTTON_X - 2, BUTTON_Y - 2, RIGHT - RIGHT_BUTTON_X + 4, BUTTON_H + 4)
   end

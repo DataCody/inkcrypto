@@ -17,6 +17,7 @@ local COINGECKO_GLOBAL_URL = "https://api.coingecko.com/api/v3/global"
 local COINGECKO_XMR_URL = "https://api.coingecko.com/api/v3/coins/markets"
   .. "?vs_currency=usd&ids=monero&price_change_percentage=24h&sparkline=true"
 local FNG_URL = "https://api.alternative.me/fng/?limit=1"
+local BACKUP_URL = "https://www.theblock.co/rss.xml"
 local NEWS_URL = "https://www.coindesk.com/arc/outboundfeeds/rss/"
 
 -- Percent-encode everything except unreserved URL characters.
@@ -47,20 +48,36 @@ local function epoch(C)
 end
 
 local start_next
+local batching = false
+
+-- Queue the entire refresh before dispatch, even on synchronous hosts.
+function M.batch(C, fn)
+  batching = true
+  local ok, err = pcall(fn)
+  batching = false
+  start_next(C)
+  if not ok then error(err, 0) end
+end
+
+function M.busy()
+  return inflight or #queue > 0
+end
 
 -- Perform one queued request. Its completion starts the next one.
 local function run(C, job)
   local finished = false
-  -- Runs once per request, whatever happens: hands the outcome to `done`, asks the
-  -- host to redraw, then starts the next queued request.
+  -- Repaint once when the serialized queue drains, including on errors.
   local function complete(data, err, body)
     if finished then return end
     finished = true
     inflight = false
     local ok, e = pcall(job.done, data, err, body)
     if not ok then pcall(job.done, nil, tostring(e)) end
-    pcall(function() C:invalidate() end)
-    start_next(C)
+    if M.busy() then
+      start_next(C)
+    else
+      pcall(function() C:invalidate() end)
+    end
   end
 
   local ok, req_err = pcall(function()
@@ -72,11 +89,12 @@ local function run(C, job)
       timeout_ms = TIMEOUT_MS,
     }, function(_ctx, resp)
       local ok2, data, derr, body = pcall(function()
-        if type(resp) ~= "table" or type(resp.body) ~= "string" then
+        if type(resp) ~= "table" then
           return nil, "empty response"
         end
         local code = tonumber(resp.status or resp.code)
         if code and (code < 200 or code >= 300) then return nil, "HTTP " .. tostring(code) end
+        if type(resp.body) ~= "string" then return nil, "empty response" end
         if job.text then return resp.body, nil, resp.body end
         local decoded = C.json:decode(resp.body)
         if type(decoded) ~= "table" then return nil, "invalid JSON" end
@@ -95,7 +113,7 @@ local function run(C, job)
 end
 
 start_next = function(C)
-  if #queue == 0 then return end
+  if batching or #queue == 0 then return end
   if inflight and epoch(C) - inflight_since < STALE_SEC then return end
   inflight = true
   inflight_since = epoch(C)
@@ -105,7 +123,7 @@ end
 -- GET `url` and decode the body as JSON (or, with `text`, hand it back undecoded),
 -- queued behind any request in flight.
 -- Calls done(decoded, nil, raw_body) on success or done(nil, reason) on failure,
--- then asks the host to redraw. Never raises.
+-- then asks the host to redraw once the queue drains. Never raises.
 function M.request_json(C, url, headers, done, text)
   if not C or not C.net then
     done(nil, "network API unavailable")
@@ -167,9 +185,46 @@ function M.fetch_fng(C, done)
   M.request_json(C, FNG_URL, {["User-Agent"] = USER_AGENT}, done)
 end
 
--- Headlines feed as raw RSS text (not JSON): done(body) or done(nil, reason).
-function M.fetch_news(C, done)
-  M.request_json(C, NEWS_URL, {["User-Agent"] = USER_AGENT}, done, true)
+-- Minimum automatic intervals. The host tick still controls price updates.
+function M.due(name, last, now, locked)
+  if not last or last <= 0 or now < last then return true end
+  local interval = 0
+  if name == "news" then interval = locked and 1800 or 900
+  elseif name == "fng" then interval = 3600
+  elseif name == "global" or name == "trend" or name:match("^chart_") then interval = 300 end
+  return now - last >= interval
+end
+
+-- A 429 pauses ALL news requests, including manual refresh and lock-screen wakes.
+-- Keep the previous version's timestamps so an upgrade respects an existing pause.
+local limited = {}
+local function limited_at(C, file)
+  local ok, saved = pcall(function() return C.storage:read(file) end)
+  return math.max(limited[file] or 0, ok and tonumber(saved) or 0)
+end
+
+function M.fetch_news(C, done, last_ok)
+  local now = epoch(C)
+  local primary = limited_at(C, "coindesk_429.txt")
+  local backup = limited_at(C, "theblock_429.txt")
+  local latest = math.max(primary, backup)
+  if latest > 0 and now >= latest and now - latest < 1800 then
+    return done(nil, "HTTP 429", latest + 1800)
+  end
+  -- Try the other feed only after the pause. Resume CoinDesk after recovery.
+  local alternate = primary > backup and primary > (last_ok or 0) and now >= primary
+  local file = alternate and "theblock_429.txt" or "coindesk_429.txt"
+  M.request_json(C, alternate and BACKUP_URL or NEWS_URL, nil, function(body, err)
+    if err == "HTTP 429" then
+      local t = epoch(C)
+      if t > 0 then
+        limited[file] = t
+        pcall(function() C.storage:write(file, tostring(t)) end)
+        return done(nil, err, t + 1800)
+      end
+    end
+    done(body, err)
+  end, true)
 end
 
 -- Seconds to wait before retrying a source after `fails` consecutive failures:

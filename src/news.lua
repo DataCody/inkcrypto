@@ -159,7 +159,7 @@ end
 -- adults); the 0.8 s allowance is an estimate for the e-ink refresh, not a measured value.
 M.READ_CPS = 17
 M.PAGE_OVERHEAD_SEC = 0.8
-M.MIN_PAGE_SEC = 2
+M.MIN_PAGE_SEC = 6
 
 function M.page_seconds(text)
   return math.max(M.MIN_PAGE_SEC, M.PAGE_OVERHEAD_SEC + #text / M.READ_CPS)
@@ -168,9 +168,8 @@ end
 -- Rolling plan for the ticker line. `page_secs[i]` lists how long each one-line page of
 -- headline i (newest first) must stay (see page_seconds). The cycle takes the newest headlines
 -- whose single pass (all their pages once) adds up to at most `cycle_sec` (at least one, at most
--- `max_items` when given), gives each the same slot of cycle_sec / K, and fills it: a one-page
--- headline stays put; a longer one repeats its pages in whole passes (at least one), and the
--- last page stays on for what is left of the slot.
+-- `max_items` when given). Spread the slot over one pass, avoiding repeated
+-- page flips on the e-ink display.
 -- Returns {k = K, steps = {{item, page, sec}, ...}}; the steps repeat from the start.
 function M.plan_cycle(page_secs, cycle_sec, max_items)
   local function pass_sec(i)
@@ -190,20 +189,10 @@ function M.plan_cycle(page_secs, cycle_sec, max_items)
   local slot = cycle_sec / k
   for i = 1, k do
     local pages = page_secs[i]
-    local first, used = #steps + 1, 0
-    if #pages <= 1 then
-      steps[#steps + 1] = {item = i, page = 1, sec = slot}
-      used = slot
-    else
-      local pass = pass_sec(i)
-      for _ = 1, math.max(1, math.floor(slot / pass + 0.5)) do
-        for page, sec in ipairs(pages) do
-          steps[#steps + 1] = {item = i, page = page, sec = sec}
-          used = used + sec
-        end
-      end
+    local extra = math.max(0, slot - pass_sec(i)) / #pages
+    for page, sec in ipairs(pages) do
+      steps[#steps + 1] = {item = i, page = page, sec = sec + extra}
     end
-    if used < slot then steps[#steps].sec = steps[#steps].sec + (slot - used) end
   end
   return {k = k, steps = steps}
 end
