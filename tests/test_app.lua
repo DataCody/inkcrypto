@@ -12,15 +12,16 @@ local epoch = 1796288700   -- 2026-12-03 09:05:00 UTC; the fake clock runs on UT
 local millis = 0
 local invalidations = 0
 local timers = {}
--- Runs the oldest pending host timer and returns the delay it was set with.
+local clock_timer
+-- Runs the oldest pending ticker timer and returns the delay it was set with.
 local function run_timer()
   for _, t in ipairs(timers) do
-    if not t.done then t.done = true; t.fn(); return t.ms end
+    if t ~= clock_timer and not t.done then t.done = true; t.fn(); return t.ms end
   end
 end
 local function pending_timers()
   local n = 0
-  for _, t in ipairs(timers) do if not t.done then n = n + 1 end end
+  for _, t in ipairs(timers) do if t ~= clock_timer and not t.done then n = n + 1 end end
   return n
 end
 -- An RSS document of {title, pub, summary, author, cats} items.
@@ -108,6 +109,8 @@ local function reset_hits() hits = {} end
 
 -- load: default 1 min tick, everything fetched once
 on_load(C)
+clock_timer = timers[1]
+eq(clock_timer.ms, 60000, "clock scheduled at the next minute")
 eq(invalidations, 1, "one redraw for all startup requests")
 eq(tick_ms, 60000, "default tick is 60 s")
 eq(hits.binance, 1, "binance on load")
@@ -156,7 +159,7 @@ eq(hits.klines, nil, "trend and chart wait")
 eq(hits.coindesk, nil, "news waits")
 eq(hits.markets, nil, "unselected xmr remains inactive")
 on_draw(C, g)
-assert(screen():find("Refreshed at 2026-12-03 09:05", 1, true), "global timestamp remains accurate")
+assert(screen():find("Refreshed at 2026-12-03 09:06", 1, true), "price timestamp advances independently")
 eq(pending_timers(), 1, "an unchanged cycle keeps its timer")
 assert(screen():find("Fed & bitcoin", 1, true), "and its place")
 assert(not screen():find("CoinGecko", 1, true), "global source label hidden after loading")
@@ -169,7 +172,7 @@ reset_hits(); epoch = epoch + 60
 on_tick(C, 60000)
 on_draw(C, g)
 assert(screen():find("Binance (cached)", 1, true), "binance flagged cached")
-assert(screen():find("Price error: HTTP 500", 1, true), "error shown on the bottom line")
+assert(screen():find("Prices 1 min old | 09:06", 1, true), "error shown on the bottom line")
 assert(screen():find("$100.00", 1, true), "last price kept")
 assert(not screen():find("CoinGecko (", 1, true), "coingecko not flagged")
 
@@ -197,12 +200,23 @@ on_draw(C, g)
 assert(not screen():find("cached", 1, true), "recovered after manual refresh")
 assert(not screen():find("error", 1, true), "error line gone after recovery")
 
--- interval button cycles 1 min -> 5 min -> manual -> 1 min and drives the host tick
-on_input(C, {type = "pointer", phase = "up", x = 50, y = 760})
-eq(tick_ms, 300000, "5 min")
-on_input(C, {type = "pointer", phase = "up", x = 50, y = 760})
+-- Every AUTO choice drives the host tick and is saved for the lock screen.
+for _, sec in ipairs({300, 900, 1800, 3600, 0}) do
+  on_input(C, {type = "pointer", phase = "up", x = 50, y = 760})
+  eq(tick_ms, sec * 1000, "host tick")
+  eq(saved_prefs.refresh_sec, sec, "saved shared interval")
+end
 eq(tick_ms, 0, "manual stops the tick")
 eq(pending_timers(), 0, "and the ticker rolling")
+local before, requests = invalidations, hits.binance
+epoch = epoch + 67
+clock_timer.done = true
+clock_timer.fn()
+clock_timer = timers[#timers]
+eq(clock_timer.ms, (60 - epoch % 60) * 1000, "late clock callback realigns with wall time")
+eq(invalidations, before + 1, "clock redraws in manual mode")
+eq(hits.binance, requests, "clock does not fetch prices")
+epoch = epoch - 67
 on_input(C, {type = "pointer", phase = "up", x = 50, y = 760})
 eq(tick_ms, 60000, "back to 1 min")
 eq(pending_timers(), 1, "rolling resumes")
@@ -468,17 +482,66 @@ C.lockscreen = {
   set_default = function() attempts = attempts + 1; selected = attempts > 1 end,
   clear_default = function() selected = false end,
 }
+local shackle_end
+g.polyline = function(_, points)
+  if points[2] == 767 then shackle_end = points[#points] end
+end
 local function tap_lock()
+  shackle_end = nil
   on_input(C, {type="pointer", phase="up", x=250, y=766})
   on_draw(C, g)
 end
 tap_lock()
-assert(screen():find("LOCK ON", 1, true), "cancel keeps original selection")
+assert(not selected and shackle_end == 762, "cancel keeps original selection")
 tap_lock()
-assert(selected and screen():find("LOCK OFF", 1, true), "lock enabled")
+assert(selected and shackle_end == 767, "lock enabled")
 tap_lock()
-assert(not selected and screen():find("LOCK ON", 1, true), "lock cleared")
+assert(not selected and shackle_end == 762, "lock cleared")
 C.lockscreen = nil
 tap_lock()
 assert(screen():find("Check firmware", 1, true), "unsupported host")
+C.device = {battery = function() return {percent = 87, charging = true} end}
+on_draw(C, g)
+assert(screen():find("87%", 1, true) and not screen():find("USD / USDT", 1, true))
+assert(not screen():find("LOCK ", 1, true), "no lock labels")
+on_input(C, {type="key", phase="down", key="up"})
+on_input(C, {type="key", phase="down", key="up"})
+on_input(C, {type="key", phase="down", key="up"})
+on_input(C, {type="key", phase="down", key="ok"})
+eq(tick_ms, 300000, "side keys reach AUTO after refresh and lock")
+-- Only the runtime schedule changes. A low battery must never overwrite AUTO.
+local b = {percent = 19, charging = false}
+C.device.battery = function() return b end
+reset_hits()
+on_tick(C, 300000)
+eq(tick_ms, 1800000, "19% lowers refresh frequency")
+assert(not next(hits), "no request on transition to a longer interval")
+on_draw(C, g)
+assert(screen():find("Low battery - Auto 30 min", 1, true))
+eq(saved_prefs.refresh_sec, 300, "original setting preserved")
+b.percent = 9
+on_tick(C, 1800000)
+eq(tick_ms, 0, "critical battery pauses the tick")
+on_tick(C, 1800000)
+assert(not next(hits), "even a pending tick cannot fetch")
+on_draw(C, g)
+assert(screen():find("Auto paused", 1, true))
+epoch = epoch + 61
+on_input(C, {type="pointer", phase="up", x=400, y=760})
+eq(hits.binance, 1, "REFRESH works under 10%")
+on_leave()
+reset_hits()
+on_load(C)
+assert(not next(hits), "no automatic requests on low-battery startup")
+b.charging = true
+local minute = timers[#timers]
+minute.done = true
+minute.fn()
+eq(tick_ms, 300000, "charging restores saved tick without user input")
+on_draw(C, g)
+before = invalidations
+on_input(C, {type="pointer", phase="up", x=200, y=380})
+eq(invalidations, before, "blank tap leaves dashboard alone")
+on_leave()
+for _, timer in ipairs(timers) do assert(timer.done, "timer left running") end
 print("test_app: ok")

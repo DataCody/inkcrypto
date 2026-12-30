@@ -66,7 +66,7 @@ files["market.json"] = serialize({
 })
 
 -- Five-minute auto refresh: the next wake is in 300 s, four sources are refreshed into the cache.
-session({refresh_sec = 300})
+session({refresh_sec = 300, lock_sec = 60})
 eq(interval, 300, "wakes follow the auto-refresh choice")
 table.sort(requests)
 eq(table.concat(requests, ","), "alternative,binance,coindesk,global", "prices, global stats, Fear & Greed and headlines")
@@ -80,9 +80,14 @@ eq(cache.global_stats.market_cap, 2e12, "global stats stored")
 eq(cache.sentiment.value, 60, "Fear & Greed stored")
 eq(cache.news[1].title, "Fed and bitcoin: calm before the storm", "headline stored")
 assert(screen():find("$100.00", 1, true), "fresh price drawn")
-assert(screen():find("09:05", 1, true), "clock drawn")
+assert(not screen():find("AS OF", 1, true), "no lock-only clock prefix")
+local found_clock = false
+for _, label in ipairs(drawn) do
+  if label == "09:05" then found_clock = true end
+end
+assert(found_clock, "standalone HH:MM header clock")
 assert(screen():find("Fed and bitcoin", 1, true), "newest headline of today drawn")
-assert(screen():find("LOCKED  updates every 5 min", 1, true), "the note replaces the buttons")
+assert(screen():find("LOCKED  AUTO 5 MIN", 1, true), "the note replaces the buttons")
 assert(not screen():find("REFRESH", 1, true), "no buttons on the lock screen")
 assert(done, "the session ends itself")
 
@@ -92,11 +97,18 @@ eq(interval, 3600, "manual: one wake an hour")
 eq(#requests, 0, "manual: no requests")
 assert(screen():find("manual refresh only", 1, true) and screen():find("$100.00", 1, true), "manual: the cache is still drawn")
 
--- No saved choice: the app default of one minute; the host's 30 s floor is respected.
+-- Default, invalid value and independent hourly mode.
 session({})
 eq(interval, 60, "default interval")
 session({refresh_sec = 10})
-eq(interval, 30, "never below the host's 30 s")
+eq(interval, 60, "invalid choice falls back to default")
+for _, sec in ipairs({60, 300, 900, 1800, 3600}) do
+  session({refresh_sec = sec, lock_sec = 0})
+  eq(interval, sec, "saved AUTO overrides old independent setting")
+  eq(requests[1], "binance", "automatic lock refresh")
+end
+session({refresh_sec = 0, lock_sec = 3600})
+eq(#requests, 0, "manual stays offline")
 
 epoch = epoch + 900
 session({})
@@ -110,11 +122,31 @@ session({})
 eq(table.concat(requests, ","), "binance,global,alternative", "lock respects foreground pause")
 assert(screen():find("Fed and bitcoin", 1, true), "cached headline during pause")
 
+local b = {percent = 10, charging = false}
+C.device = {battery = function() return b end}
+session({refresh_sec=60})
+eq(interval, 1800, "power saving on lock")
+assert(screen():find("LOCKED  AUTO 30 MIN", 1, true))
+b.percent = 9
+session({refresh_sec=60})
+eq(interval, 3600, "critical battery uses slowest wake")
+eq(#requests, 0, "no requests at 9%")
+assert(screen():find("Auto paused", 1, true))
+b.charging = true
+session({refresh_sec=60})
+eq(interval, 60, "charging restores short interval")
+eq(requests[1], "binance", "charging enables fetching")
+epoch = epoch + 720
+C.net = {keep_wifi = function() end, request = function(_, _, cb) cb(nil, {status=500}) end}
+session({refresh_sec=60})
+assert(screen():find("Prices 12 min old", 1, true), "failed lock fetch retains age")
+
 -- The host gives no network (battery low, Wi-Fi unavailable): draw what is cached.
 C.net = nil
 session({refresh_sec = 60})
 eq(interval, 60, "still schedules the next wake")
 eq(#requests, 0, "no network, no requests")
+assert(screen():find("Offline | Prices 12 min old", 1, true))
 assert(screen():find("$100.00", 1, true) and done, "cached data drawn and the session ends")
 
 print("test_lockscreen: ok")

@@ -49,6 +49,12 @@ end
 
 local start_next
 local batching = false
+local idle_handler
+
+-- The foreground may combine the batch redraw with other UI changes.
+function M.on_idle(fn)
+  idle_handler = fn
+end
 
 -- Queue the entire refresh before dispatch, even on synchronous hosts.
 function M.batch(C, fn)
@@ -76,7 +82,8 @@ local function run(C, job)
     if M.busy() then
       start_next(C)
     else
-      pcall(function() C:invalidate() end)
+      if idle_handler then pcall(idle_handler)
+      else pcall(function() C:invalidate() end) end
     end
   end
 
@@ -242,11 +249,6 @@ function M.health(s, has_data)
   if s.fails > 0 then return has_data and "cached" or "unavailable" end
   if s.session_ok then return nil end
   return has_data and "cached" or "loading"
-end
-
--- Keep Wi-Fi up for the standard window (errors are the caller's to handle).
-function M.hold_wifi(C)
-  if C and C.net then C.net:keep_wifi(WIFI_KEEP_MS) end
 end
 
 -- Release the Wi-Fi hold (call when the app is closed). Never raises.

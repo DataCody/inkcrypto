@@ -178,6 +178,10 @@ function M.fmt_price(v)
   if not n then return "--" end
   if n >= 1000 then return "$" .. group(string.format("%.0f", n)) end
   if n >= 1 then return string.format("$%.2f", n) end
+  if n > 0 and n < 0.0001 then
+    if n < 1e-8 then return string.format("$%.2e", n) end
+    return (string.format("$%.8f", n):gsub("0+$", ""))
+  end
   return string.format("$%.4f", n)
 end
 

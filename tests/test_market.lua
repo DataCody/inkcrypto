@@ -7,6 +7,9 @@ local function eq(a, b, msg)
 end
 
 -- fmt_price
+eq(M.fmt_price(0.0000067), "$0.0000067", "tiny price stays nonzero")
+eq(M.fmt_num(0.00000001), "0.00000001", "eight decimal chart label")
+eq(M.fmt_price(1e-10), "$1.00e-10", "sub-satoshi precision")
 eq(M.fmt_price(67890.4), "$67,890", "large price")
 eq(M.fmt_price(1234), "$1,234", "thousands")
 eq(M.fmt_num(59274), "59,274", "no currency sign")

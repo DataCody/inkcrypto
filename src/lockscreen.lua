@@ -1,7 +1,7 @@
 -- lockscreen.lua
 -- The app's lock screen (a separate entry file, declared in manifest.json). The host runs a short
--- session when the device locks and one on every wake, at an interval this file sets: the app's
--- auto-refresh choice, or an hour in manual mode. A session refreshes prices, global stats, Fear &
+-- session when the device locks and one on every wake, at an interval this file sets: the saved
+-- dashboard interval, or an hour in manual mode. A session refreshes prices, global stats, Fear &
 -- Greed and the headlines into the shared cache when the host allows the network, then draws the
 -- dashboard from the cache with a note in place of the buttons. Trends and the chart are not
 -- refreshed here, so they show what the app last fetched.
@@ -13,17 +13,20 @@ local Market = require("market")
 local Indicators = require("indicators")
 local News = require("news")
 local Clock = require("clock")
+local Refresh = require("refresh_options")
+local Power = require("power")
+local BatteryTest = require("battery_test")
+local Freshness = require("freshness")
 local Storage = require("storage")
 local Renderer = require("renderer")
 
-local MIN_INTERVAL_SEC, MAX_INTERVAL_SEC = 30, 3600   -- the host's limits for set_interval
-local DEFAULT_REFRESH_SEC = 60
+local MAX_INTERVAL_SEC = 3600
 
-local C
+local C, price_failed
 
 -- The app's saved choices with its defaults: refresh interval, chart asset and timeframe, watchlist.
 local function load_prefs()
-  local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
+  local prefs = {chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
     assets = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"}}
   local saved = Storage.load_prefs(C)
   if Market.asset(saved.chart_asset) then prefs.chart_asset = saved.chart_asset end
@@ -32,7 +35,7 @@ local function load_prefs()
       if Market.asset(saved.assets[i]) then prefs.assets[i] = saved.assets[i] end
     end
   end
-  if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
+  prefs.refresh_sec = Refresh.read(saved)
   for _, tf in ipairs(Market.TIMEFRAMES) do
     if saved.chart_tf == tf then prefs.chart_tf = tf end
   end
@@ -60,7 +63,7 @@ local function refresh(prefs)
   end
   Api.fetch_tickers(C, symbols, function(data)
     local quotes = data and Market.parse_tickers(data)
-    if not quotes or next(quotes) == nil then return end
+    if not quotes or next(quotes) == nil then price_failed = true; return end
     patch("market", function(cache)
       cache.market = cache.market or {}
       for symbol, quote in pairs(quotes) do cache.market[symbol] = quote end
@@ -95,13 +98,16 @@ end
 
 -- Host hook: a lock-screen session starts. Set the next wake and refresh when allowed.
 function on_load(c)
-  C = c
+  C, price_failed = c, false
   pcall(function()
     local prefs = load_prefs()
-    local manual = prefs.refresh_sec <= 0
-    local interval = manual and MAX_INTERVAL_SEC or math.max(MIN_INTERVAL_SEC, math.min(MAX_INTERVAL_SEC, math.floor(prefs.refresh_sec)))
+    local battery = Power.read(C)
+    local sec = Power.interval(prefs.refresh_sec, battery)
+    local interval = sec == 0 and MAX_INTERVAL_SEC or sec
     pcall(function() C.lock:set_interval(interval) end)
-    if C.net and not manual then Api.batch(C, function() refresh(prefs) end) end
+    local t = clock_now()
+    pcall(BatteryTest.sample, C, t and tonumber(t.epoch_sec) or 0, battery, prefs.refresh_sec, sec)
+    if C.net and sec > 0 then Api.batch(C, function() refresh(prefs) end) end
   end)
 end
 
@@ -117,18 +123,25 @@ function on_draw(c, g)
     local news = t and News.today(state.news, tonumber(t.epoch_sec) or 0, Clock.utc_offset(t)) or {}
     local assets = {}
     for i, symbol in ipairs(prefs.assets) do assets[i] = Market.asset(symbol) end
-    local manual = prefs.refresh_sec <= 0
+    local battery = Power.read(C)
+    local sec = Power.interval(prefs.refresh_sec, battery)
+    local paused = sec == 0 and prefs.refresh_sec > 0
     local view = {
       refresh_label = "",
       clock = t and Clock.hm(t) or nil,
+      battery = battery,
+      freshness = Freshness.line(state.src.market, t and tonumber(t.epoch_sec) or 0, {
+        requested = prefs.refresh_sec, interval = sec,
+        failed = price_failed, offline = not C.net,
+      }),
       chart_tf = prefs.chart_tf,
       chart_asset = Market.asset(prefs.chart_asset),
       chart_key = "chart_" .. prefs.chart_asset .. "_" .. prefs.chart_tf,
       assets = assets,
       flags = {},
       ticker = news[1] and {title = news[1].title, page = 1} or nil,
-      lock_note = manual and "LOCKED  manual refresh only"
-        or ("LOCKED  updates every " .. math.max(1, math.floor(prefs.refresh_sec / 60 + 0.5)) .. " min"),
+      lock_note = paused and "LOCKED  power saving" or sec == 0 and "LOCKED  manual refresh only"
+        or ("LOCKED  " .. Refresh.label(sec)),
     }
     Renderer.draw(g, c.fonts, state, view)
   end)

@@ -64,6 +64,12 @@ end
 
 local start_next
 local batching = false
+local idle_handler
+
+-- The foreground may combine the batch redraw with other UI changes.
+function M.on_idle(fn)
+  idle_handler = fn
+end
 
 -- Queue the entire refresh before dispatch, even on synchronous hosts.
 function M.batch(C, fn)
@@ -91,7 +97,8 @@ local function run(C, job)
     if M.busy() then
       start_next(C)
     else
-      pcall(function() C:invalidate() end)
+      if idle_handler then pcall(idle_handler)
+      else pcall(function() C:invalidate() end) end
     end
   end
 
@@ -259,14 +266,70 @@ function M.health(s, has_data)
   return has_data and "cached" or "loading"
 end
 
--- Keep Wi-Fi up for the standard window (errors are the caller's to handle).
-function M.hold_wifi(C)
-  if C and C.net then C.net:keep_wifi(WIFI_KEEP_MS) end
-end
-
 -- Release the Wi-Fi hold (call when the app is closed). Never raises.
 function M.release_wifi(C)
   if C and C.net then pcall(function() C.net:keep_wifi(1) end) end
+end
+
+return M
+end
+
+__mods['battery_test'] = function()
+-- Optional device-only measurement. A marker enables one continuous run per AUTO
+-- interval. Sample only on existing lock wakes, never schedule measurement wakes.
+local M = {}
+local DAY = 24 * 3600
+local ACTIVE = "battery-active.json"
+
+local function enabled(c)
+  local raw = c.storage:read("battery-test.txt")
+  return type(raw) == "string" and raw:match("^%s*on%s*$")
+end
+
+local function read(c, name)
+  local raw = c.storage:read(name)
+  if raw then return c.json:decode(raw) end
+end
+
+local function write(c, name, data)
+  c.storage:write(name, c.json:encode(data))
+end
+
+-- Unlocking invalidates an unfinished run, but keeps completed measurements.
+function M.interrupt(c)
+  if not enabled(c) then return end
+  local run = read(c, ACTIVE)
+  if run and run.start then
+    write(c, "battery-interrupted.json", run)
+    write(c, ACTIVE, {})
+  end
+end
+
+function M.sample(c, now, battery, requested, effective)
+  if not enabled(c) then return end
+  if not battery or battery.charging or requested == 0 or requested ~= effective or now <= 0 then
+    return M.interrupt(c)
+  end
+  local result = "battery-" .. requested .. ".json"
+  if c.storage:read(result) then return end
+  local run = read(c, ACTIVE) or {}
+  if run.interval_sec ~= requested or now < run.last or now - run.last > requested * 2 + 60 then
+    if run.start then write(c, "battery-interrupted.json", run) end
+    run = {interval_sec = requested, start = now, start_pct = battery.percent,
+      samples = 0, max_gap_sec = 0, no_net = 0, last = now}
+  end
+  run.max_gap_sec = math.max(run.max_gap_sec, now - run.last)
+  run.last, run.end_pct = now, battery.percent
+  run.elapsed_sec = now - run.start
+  run.drop_pp = run.start_pct - battery.percent
+  run.samples = run.samples + 1
+  if not c.net then run.no_net = run.no_net + 1 end
+  if run.elapsed_sec >= DAY then
+    write(c, result, run)
+    write(c, ACTIVE, {})
+  else
+    write(c, ACTIVE, run)
+  end
 end
 
 return M
@@ -299,6 +362,50 @@ function M.utc_offset(t)
   local diff = (local_min - utc_min) % 1440
   if diff > 720 then diff = diff - 1440 end
   return diff * 60
+end
+
+return M
+end
+
+__mods['freshness'] = function()
+-- Price age measures elapsed time since a successful ticker response.
+local M = {}
+
+local function age_text(seconds)
+  if seconds < 60 then return "<1 min" end
+  local minutes = math.floor(seconds / 60)
+  if minutes < 60 then return minutes .. " min" end
+  return math.floor(minutes / 60) .. "h " .. minutes % 60 .. "m"
+end
+
+function M.line(market, now, status)
+  local last = tonumber(market.last_ok) or 0
+  local age = last > 0 and now >= last and now - last or nil
+  local stamp = market.stamp or "--:--"
+  local short = stamp:match("%d%d:%d%d$") or "--:--"
+  local interval = status.interval
+  if interval == 0 and status.requested > 0 then
+    return "Low battery - Auto paused | " .. short
+  end
+
+  -- Allow one minute of scheduling jitter, but report an actual failure immediately.
+  local limited = interval > status.requested
+  local offline = interval > 0 and status.offline
+  local overdue = interval > 0 and age and age >= interval + 60
+  if offline or status.failed or overdue then
+    if limited then
+      local message = offline and "Offline" or "Update failed"
+      if age then message = (offline and "Offline " or "Prices ") .. age_text(age) .. " old" end
+      return message .. " | Auto 30 min"
+    end
+    local prefix = offline and "Offline" or "Price update failed"
+    if not market.stamp and not age then return prefix .. " | No prices yet" end
+    if not age then return prefix .. " | Last " .. short end
+    return (offline and "Offline | Prices " or "Prices ") .. age_text(age) .. " old | " .. short
+  end
+  if limited then return "Low battery - Auto 30 min | " .. short end
+  if status.warning then return "Prices " .. short .. " | " .. status.warning end
+  return "Refreshed at " .. stamp
 end
 
 return M
@@ -603,6 +710,10 @@ function M.fmt_price(v)
   if not n then return "--" end
   if n >= 1000 then return "$" .. group(string.format("%.0f", n)) end
   if n >= 1 then return string.format("$%.2f", n) end
+  if n > 0 and n < 0.0001 then
+    if n < 1e-8 then return string.format("$%.2e", n) end
+    return (string.format("$%.8f", n):gsub("0+$", ""))
+  end
   return string.format("$%.4f", n)
 end
 
@@ -832,20 +943,69 @@ end
 return M
 end
 
+__mods['power'] = function()
+-- Battery readings are optional on some hosts. Never persist an override to prefs.
+local M = {}
+
+function M.read(c)
+  local ok, b = pcall(function() return c.device:battery() end)
+  if not ok or type(b) ~= "table" then return nil end
+  local n = tonumber(b.percent)
+  if n and n >= 0 and n <= 100 then
+    return {percent = math.floor(n), charging = b.charging == true or b.charging == 1}
+  end
+end
+
+function M.interval(requested, battery)
+  if requested == 0 or not battery or battery.charging then return requested end
+  if battery.percent < 10 then return 0 end
+  if battery.percent < 20 then return math.max(requested, 1800) end
+  return requested
+end
+
+return M
+end
+
+__mods['refresh_options'] = function()
+-- One saved interval for the dashboard and the sleep screen.
+local M = {default = 60}
+local options = {60, 300, 900, 1800, 3600, 0}
+local labels = {[60]="AUTO 1 MIN", [300]="AUTO 5 MIN", [900]="AUTO 15 MIN",
+  [1800]="AUTO 30 MIN", [3600]="AUTO 1 HOUR", [0]="MANUAL"}
+
+function M.read(saved)
+  local sec = tonumber(saved.refresh_sec)
+  return labels[sec] and sec or M.default
+end
+
+function M.next(sec)
+  for i, value in ipairs(options) do
+    if sec == value then return options[i % #options + 1] end
+  end
+  return M.default
+end
+
+function M.label(sec)
+  return labels[sec]
+end
+
+return M
+end
+
 __mods['renderer'] = function()
 -- renderer.lua
 -- Drawing for the 480x800 e-ink screen. Reads the app state, never mutates it.
 -- Black on white, hairline rules and frames only: solid areas ghost on e-ink and
 -- the host has no grey. Coordinates are absolute pixels, top-left origin.
 --
---   y=6    header: logo, pair, clock of the last redraw
+--   y=6    header: logo, clock and battery
 --   y=62   global strip: market cap | 24 h volume | BTC dominance (CoinGecko), with dividers,
 --          and below them one rolling headline (tap it to open the news reader)
 --   y=140  MARKET WATCH: column heads, then symbol, price, 24 h change, 24 h trend line
 --          (dashed = current price)
 --   y=346  FEAR & GREED gauge (left) and BTC 24H RANGE (right)
 --   y=510  BTC PRICE CHART: candles with volume bars along the bottom, tabs 1H / 1D / 1Y
---   y=724  footer: Global update date + time (an error replaces it), two framed buttons
+--   y=724  footer: price freshness, refresh interval, lock and refresh buttons
 --
 -- Every block names its data source. A block whose source is stale or failing gets
 -- a flag ("cached" / "unavailable" / "loading") next to that name, so the rest of
@@ -863,7 +1023,7 @@ __mods['renderer'] = function()
 --                 which of its one-line pages), or nil
 --   reader        the news reader page when open: {items, scroll, layout}; items are today's
 --                 headlines, layout is reader_layout() of them
---   lock_note     lock screen only: a line that takes the place of the two buttons
+--   lock_note     lock screen only: a line that takes the place of the buttons
 --   error         message for the bottom line, or nil
 --   clock         "HH:MM" or nil
 
@@ -882,7 +1042,7 @@ local LEFT, RIGHT = 18, 462
 -- part refreshes and the left part cycles the auto-refresh interval. Chart tabs sit
 -- on the chart title row.
 local BUTTON_MIN_Y = 745
-local LOCK_MIN_X, REFRESH_MIN_X = 178, 327
+local LOCK_X, RIGHT_BUTTON_X = 208, 282
 local TAB_Y, TAB_H, TAB_W, TAB_GAP = 514, 28, 44, 4
 
 -- Tabs right-aligned on the title row, one per chart timeframe.
@@ -905,7 +1065,9 @@ function M.hit_test(x, y)
     return "asset:" .. (math.floor((y - 198) / 36) + 1)
   end
   if y >= BUTTON_MIN_Y then
-    return x >= REFRESH_MIN_X and "refresh" or x >= LOCK_MIN_X and "lock" or "interval"
+    if x >= RIGHT_BUTTON_X - 4 then return "refresh" end
+    if x >= LOCK_X - 4 then return "lock" end
+    return "interval"
   end
   if y >= TAB_Y - 4 and y <= TAB_Y + TAB_H + 4 and x >= TABS[1].x - TAB_GAP then
     for _, tab in ipairs(TABS) do
@@ -971,14 +1133,6 @@ end
 local function source_label(name, flag)
   if flag then return name .. " (" .. flag .. ")" end
   return name
-end
-
--- "(cached)" etc. when a source is not fresh; nil when it is fine. The source names
--- themselves are no longer drawn on the sections (see the commented-out labels below).
-local function flag_label(...)
-  for _, flag in ipairs({...}) do
-    if flag then return "(" .. flag .. ")" end
-  end
 end
 
 -- Solid triangle, 11 px wide and 8 tall, pointing up (dir > 0) or down.
@@ -1049,10 +1203,43 @@ local function draw_header(ui, view)
   ui.g:rect(cx - 2, cy - 4, 5, 8, {fill = true})
   ui.g:line(cx + 10, cy + 2, cx + 10, cy - 11)
   ui.g:rect(cx + 8, cy - 8, 5, 7)
-  text(ui, LEFT + 54, 16, "InkCrypto", "large")
-  text_right(ui, RIGHT, 8, "USD / USDT", "small")
-  -- Time of this redraw: it does not tick on its own, see the update times below.
-  if view.clock then text_right(ui, RIGHT, 32, view.clock, "medium") end
+  local title_x, title = LEFT + 54, "InkCrypto"
+  local edge, b = RIGHT, view.battery
+  if b then
+    local label = b.percent .. "%"
+    text_right(ui, RIGHT, 19, label, "medium")
+    local x = RIGHT - text_width(ui, label, "medium") - 39
+    ui.g:rect(x, 23, 28, 16)
+    ui.g:rect(x + 28, 27, 3, 8, {fill = true})
+    edge = x - 16
+    if b.charging then
+      -- Keep the bolt on white at every charge level. The label still shows the percentage.
+      ui.g:polyline({
+        x+15,25, x+18,25, x+17,26, x+14,26, x+13,27, x+16,27,
+        x+15,28, x+12,28, x+11,29, x+14,29, x+19,30, x+10,30,
+        x+9,31, x+18,31, x+17,32, x+13,32, x+13,33, x+16,33,
+        x+15,34, x+12,34, x+12,35, x+14,35, x+13,36, x+11,36, x+11,37,
+      })
+    else
+      local fill = math.floor(24 * b.percent / 100 + 0.5)
+      if fill > 0 then ui.g:rect(x + 2, 25, fill, 12, {fill = true}) end
+      if b.percent < 20 then
+        text_right(ui, x - 4, 19, "!", "medium")
+        edge = edge - 8
+      end
+    end
+  end
+  -- Leave a measured gap even when the firmware uses wider fonts.
+  local available = edge - title_x - 12
+  local size = "large"
+  if view.clock then
+    local width = text_width(ui, view.clock, "medium")
+    local compact = text_width(ui, title, size) + width > available
+    if compact then width = text_width(ui, view.clock, "small") end
+    if text_width(ui, title, size) + width > available then size = "medium" end
+    text_right(ui, edge, compact and 21 or 19, view.clock, compact and "small" or "medium")
+  end
+  text(ui, title_x, size == "large" and 16 or 19, title, size)
   rule(ui, 62)
 end
 
@@ -1153,7 +1340,12 @@ local function draw_watch_row(ui, state, asset, top)
   local q = state.market[asset.symbol] or {}
   local asset_font = #asset.name > 4 and "small" or "medium"
   selectable_center(ui, ASSET_CX, top + 4, asset.name, asset_font)
-  text_center(ui, PRICE_CX, top + 4, Market.fmt_price(q.price), "medium")
+  local price = Market.fmt_price(q.price)
+  local compact = text_width(ui, price, "medium") > 104
+  if compact and text_width(ui, price, "small") > 104 then
+    price = string.format("$%.2e", q.price)
+  end
+  text_center(ui, PRICE_CX, top + (compact and 7 or 4), price, compact and "small" or "medium")
 
   -- Arrow + percentage, centred as one unit.
   local pct_text = Market.fmt_pct(q.change)
@@ -1191,7 +1383,13 @@ end
 local function draw_watch(ui, state, flags, assets)
   text(ui, LEFT, 146, "MARKET WATCH", "medium")
   local sources = watch_sources(flags)
-  if sources then text_right(ui, RIGHT, 150, sources, "small") end
+  if sources then
+    local room = RIGHT - LEFT - text_width(ui, "MARKET WATCH", "medium") - 12
+    if text_width(ui, sources, "small") > room then
+      sources = sources:gsub("unavailable", "N/A"):gsub("[()]", "")
+    end
+    text_right(ui, RIGHT, 150, shorten(ui, sources, room, "small"), "small")
+  end
   -- Column heads, centred over the columns drawn by draw_watch_row.
   text_center(ui, ASSET_CX, 172, "ASSET", "small")
   text_center(ui, PRICE_CX, 172, "LAST PRICE", "small")
@@ -1218,9 +1416,11 @@ local function draw_sentiment(ui, state, flags)
   draw_gauge(ui, cx, 432, 46, s.value)
   text_center(ui, cx, 436, (s.value and tostring(s.value) or "--") .. " / 100", "medium")
   text_center(ui, cx, 462, string.upper(s.label or "No reading"), "small")
-  -- text(ui, LEFT, 486, source_label("Alternative.me", flags.fng), "small")
-  local flag = flag_label(flags.fng)
-  if flag then text(ui, LEFT, 486, "Alternative.me " .. flag, "small") end
+  if flags.fng then
+    local label = source_label("Alternative.me", flags.fng)
+    if text_width(ui, label, "small") > MID_SPLIT - LEFT - 8 then label = "(" .. flags.fng .. ")" end
+    text(ui, LEFT, 486, label, "small")
+  end
 end
 
 local function draw_btc_range(ui, state, flags)
@@ -1243,9 +1443,7 @@ local function draw_btc_range(ui, state, flags)
     ui.g:line(marker_x + 4, 462, marker_x, 457)
   end
   text(ui, RANGE_X, 466, "CURRENT " .. Market.fmt_price(btc.price), "small")
-  -- text(ui, RANGE_X, 486, source_label("Binance", flags.market), "small")
-  local flag = flag_label(flags.market)
-  if flag then text(ui, RANGE_X, 486, "Binance " .. flag, "small") end
+  if flags.market then text(ui, RANGE_X, 486, source_label("Binance", flags.market), "small") end
 end
 
 -- BTC PRICE CHART ----------------------------------------------------------------
@@ -1258,14 +1456,20 @@ local PAD = 4
 -- Volume bars share the plot, in a band along the bottom that candles never enter.
 local function draw_candles(ui, candles)
   local lo, hi, vmax = Indicators.chart_range(candles)
-  local span = math.max(hi - lo, 1e-9)
+  local ticks = hi == lo and {hi} or {hi, (hi + lo) / 2, lo}
+  local left = PLOT_X0
+  for _, v in ipairs(ticks) do
+    left = math.max(left, text_width(ui, Market.fmt_num(v), "small") + 16)
+  end
+  ui.g:rect(left, PLOT_TOP, RIGHT - left, PLOT_BOTTOM - PLOT_TOP)
   local price_bottom = PLOT_BOTTOM - VOL_H - 6
   local function py(v)
-    return math.floor(price_bottom - (v - lo) / span * (price_bottom - PLOT_TOP - PAD) + 0.5)
+    if hi == lo then return math.floor((PLOT_TOP + price_bottom) / 2) end
+    return math.floor(price_bottom - (v - lo) / (hi - lo) * (price_bottom - PLOT_TOP - PAD) + 0.5)
   end
-  local step = (RIGHT - PLOT_X0) / #candles
+  local step = (RIGHT - left) / #candles
   for i, c in ipairs(candles) do
-    local cx = math.floor(PLOT_X0 + (i - 0.5) * step)
+    local cx = math.floor(left + (i - 0.5) * step)
     local o, h, l, cl, v = c[1], c[2], c[3], c[4], c[5]
     ui.g:line(cx, py(h), cx, py(l))
     local top, bottom = py(math.max(o, cl)), py(math.min(o, cl))
@@ -1281,10 +1485,10 @@ local function draw_candles(ui, candles)
     end
   end
   -- Price axis: highest high, middle, lowest low.
-  for _, v in ipairs({hi, (hi + lo) / 2, lo}) do
+  for _, v in ipairs(ticks) do
     local y = py(v)
-    ui.g:line(PLOT_X0 - 4, y, PLOT_X0, y)
-    text_right(ui, PLOT_X0 - 8, math.max(PLOT_TOP, math.min(price_bottom - 14, y - 10)), Market.fmt_num(v), "small")
+    ui.g:line(left - 4, y, left, y)
+    text_right(ui, left - 8, math.max(PLOT_TOP, math.min(price_bottom - 14, y - 10)), Market.fmt_num(v), "small")
   end
 end
 
@@ -1306,11 +1510,11 @@ local function draw_chart(ui, state, view)
   -- Only a problem is worth a word here.
   if view.flags.chart then text(ui, math.max(80, LEFT + title_width + 16), TAB_Y + 4, "(" .. view.flags.chart .. ")", "small") end
   draw_tabs(ui, "tf:" .. view.chart_tf)
-  ui.g:rect(PLOT_X0, PLOT_TOP, RIGHT - PLOT_X0, PLOT_BOTTOM - PLOT_TOP)
   local candles = state.chart[view.chart_key]
   if candles and #candles >= 2 then
     draw_candles(ui, candles)
   else
+    ui.g:rect(PLOT_X0, PLOT_TOP, RIGHT - PLOT_X0, PLOT_BOTTOM - PLOT_TOP)
     text_center(ui, (PLOT_X0 + RIGHT) / 2, (PLOT_TOP + PLOT_BOTTOM) / 2 - 10, "No chart data", "small")
   end
 end
@@ -1322,30 +1526,39 @@ local function draw_button(ui, x, y, w, h, label)
   ui.g:rect(x, y, w, h)
   ui.g:line(x + 2, y + h + 1, x + w + 1, y + h + 1)
   ui.g:line(x + w + 1, y + 2, x + w + 1, y + h + 1)
+  if not label then return end
   -- Leave room for the inset focus frame and device font differences.
   local compact = text_width(ui, label, "medium") > w - 16
   text_center(ui, x + w / 2, y + (compact and 6 or 4), label, compact and "small" or "medium")
 end
 
 local BUTTON_Y, BUTTON_H = 752, 30
-local LEFT_BUTTON_W = 156
-local LOCK_X, LOCK_W = 184, 136
-local RIGHT_BUTTON_X = 332
+local LEFT_BUTTON_W, LOCK_W = LOCK_X - LEFT - 10, RIGHT_BUTTON_X - LOCK_X - 10
 
-local function draw_footer(ui, state, view)
-  rule(ui, 724)
-  -- Update line: the last successful global-stats update.
-  if view.error then
-    text(ui, LEFT, 728, view.error, "small")
-  else
-    text(ui, LEFT, 728, "Refreshed at " .. (state.src.global.stamp or "--:--"), "small")
+-- Draw the current selection without relying on emoji support in the device font.
+local function draw_lock(ui, selected)
+  draw_button(ui, LOCK_X, BUTTON_Y, LOCK_W, BUTTON_H)
+  local x, y = LOCK_X + LOCK_W / 2, BUTTON_Y + 15
+  local top = selected and y - 10 or y - 12
+  for i = 0, 1 do
+    ui.g:polyline({x-6+i,y, x-6+i,top+4, x-3,top+i, x+3,top+i,
+      x+6-i,top+4, x+6-i,selected and y or y-5})
   end
+  ui.g:rect(x-9,y-1,18,11)
+  ui.g:rect(x-8,y,16,9)
+  ui.g:rect(x-2,y+2,4,3,{fill=true})
+  ui.g:rect(x-1,y+5,2,2,{fill=true})
+end
+
+local function draw_footer(ui, view)
+  rule(ui, 724)
+  text(ui, LEFT, 728, shorten(ui, view.error or view.freshness, RIGHT - LEFT, "small"), "small")
   if view.lock_note then
     text(ui, LEFT, BUTTON_Y + 4, view.lock_note, "medium")
     return
   end
   draw_button(ui, LEFT, BUTTON_Y, LEFT_BUTTON_W, BUTTON_H, view.refresh_label)
-  draw_button(ui, LOCK_X, BUTTON_Y, LOCK_W, BUTTON_H, view.lock_label or "LOCK ON")
+  draw_lock(ui, view.lock_selected)
   draw_button(ui, RIGHT_BUTTON_X, BUTTON_Y, RIGHT - RIGHT_BUTTON_X, BUTTON_H, "REFRESH")
 end
 
@@ -1527,7 +1740,7 @@ function M.draw(g, fonts, state, view)
   draw_btc_range(ui, state, view.flags)
   ui.g:line(MID_SPLIT, MID_TOP + 4, MID_SPLIT, 502)
   draw_chart(ui, state, view)
-  draw_footer(ui, state, view)
+  draw_footer(ui, view)
   draw_focus(ui, view)
 end
 
@@ -1633,8 +1846,8 @@ end
 
 -- lockscreen.lua
 -- The app's lock screen (a separate entry file, declared in manifest.json). The host runs a short
--- session when the device locks and one on every wake, at an interval this file sets: the app's
--- auto-refresh choice, or an hour in manual mode. A session refreshes prices, global stats, Fear &
+-- session when the device locks and one on every wake, at an interval this file sets: the saved
+-- dashboard interval, or an hour in manual mode. A session refreshes prices, global stats, Fear &
 -- Greed and the headlines into the shared cache when the host allows the network, then draws the
 -- dashboard from the cache with a note in place of the buttons. Trends and the chart are not
 -- refreshed here, so they show what the app last fetched.
@@ -1646,17 +1859,20 @@ local Market = require("market")
 local Indicators = require("indicators")
 local News = require("news")
 local Clock = require("clock")
+local Refresh = require("refresh_options")
+local Power = require("power")
+local BatteryTest = require("battery_test")
+local Freshness = require("freshness")
 local Storage = require("storage")
 local Renderer = require("renderer")
 
-local MIN_INTERVAL_SEC, MAX_INTERVAL_SEC = 30, 3600   -- the host's limits for set_interval
-local DEFAULT_REFRESH_SEC = 60
+local MAX_INTERVAL_SEC = 3600
 
-local C
+local C, price_failed
 
 -- The app's saved choices with its defaults: refresh interval, chart asset and timeframe, watchlist.
 local function load_prefs()
-  local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
+  local prefs = {chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
     assets = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"}}
   local saved = Storage.load_prefs(C)
   if Market.asset(saved.chart_asset) then prefs.chart_asset = saved.chart_asset end
@@ -1665,7 +1881,7 @@ local function load_prefs()
       if Market.asset(saved.assets[i]) then prefs.assets[i] = saved.assets[i] end
     end
   end
-  if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
+  prefs.refresh_sec = Refresh.read(saved)
   for _, tf in ipairs(Market.TIMEFRAMES) do
     if saved.chart_tf == tf then prefs.chart_tf = tf end
   end
@@ -1693,7 +1909,7 @@ local function refresh(prefs)
   end
   Api.fetch_tickers(C, symbols, function(data)
     local quotes = data and Market.parse_tickers(data)
-    if not quotes or next(quotes) == nil then return end
+    if not quotes or next(quotes) == nil then price_failed = true; return end
     patch("market", function(cache)
       cache.market = cache.market or {}
       for symbol, quote in pairs(quotes) do cache.market[symbol] = quote end
@@ -1728,13 +1944,16 @@ end
 
 -- Host hook: a lock-screen session starts. Set the next wake and refresh when allowed.
 function on_load(c)
-  C = c
+  C, price_failed = c, false
   pcall(function()
     local prefs = load_prefs()
-    local manual = prefs.refresh_sec <= 0
-    local interval = manual and MAX_INTERVAL_SEC or math.max(MIN_INTERVAL_SEC, math.min(MAX_INTERVAL_SEC, math.floor(prefs.refresh_sec)))
+    local battery = Power.read(C)
+    local sec = Power.interval(prefs.refresh_sec, battery)
+    local interval = sec == 0 and MAX_INTERVAL_SEC or sec
     pcall(function() C.lock:set_interval(interval) end)
-    if C.net and not manual then Api.batch(C, function() refresh(prefs) end) end
+    local t = clock_now()
+    pcall(BatteryTest.sample, C, t and tonumber(t.epoch_sec) or 0, battery, prefs.refresh_sec, sec)
+    if C.net and sec > 0 then Api.batch(C, function() refresh(prefs) end) end
   end)
 end
 
@@ -1750,18 +1969,25 @@ function on_draw(c, g)
     local news = t and News.today(state.news, tonumber(t.epoch_sec) or 0, Clock.utc_offset(t)) or {}
     local assets = {}
     for i, symbol in ipairs(prefs.assets) do assets[i] = Market.asset(symbol) end
-    local manual = prefs.refresh_sec <= 0
+    local battery = Power.read(C)
+    local sec = Power.interval(prefs.refresh_sec, battery)
+    local paused = sec == 0 and prefs.refresh_sec > 0
     local view = {
       refresh_label = "",
       clock = t and Clock.hm(t) or nil,
+      battery = battery,
+      freshness = Freshness.line(state.src.market, t and tonumber(t.epoch_sec) or 0, {
+        requested = prefs.refresh_sec, interval = sec,
+        failed = price_failed, offline = not C.net,
+      }),
       chart_tf = prefs.chart_tf,
       chart_asset = Market.asset(prefs.chart_asset),
       chart_key = "chart_" .. prefs.chart_asset .. "_" .. prefs.chart_tf,
       assets = assets,
       flags = {},
       ticker = news[1] and {title = news[1].title, page = 1} or nil,
-      lock_note = manual and "LOCKED  manual refresh only"
-        or ("LOCKED  updates every " .. math.max(1, math.floor(prefs.refresh_sec / 60 + 0.5)) .. " min"),
+      lock_note = paused and "LOCKED  power saving" or sec == 0 and "LOCKED  manual refresh only"
+        or ("LOCKED  " .. Refresh.label(sec)),
     }
     Renderer.draw(g, c.fonts, state, view)
   end)

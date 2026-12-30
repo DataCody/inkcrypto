@@ -33,17 +33,12 @@ local Market = require("market")
 local Indicators = require("indicators")
 local News = require("news")
 local Clock = require("clock")
+local Refresh = require("refresh_options")
+local Power = require("power")
+local BatteryTest = require("battery_test")
+local Freshness = require("freshness")
 local Storage = require("storage")
 local Renderer = require("renderer")
-
--- Auto-refresh choices for the Binance prices; tapping the footer button cycles them.
--- sec = 0 disables the host tick, so only manual refreshes run.
-local REFRESH_OPTIONS = {
-  {sec = 0, label = "MANUAL"},
-  {sec = 60, label = "AUTO 1 MIN"},
-  {sec = 300, label = "AUTO 5 MIN"},
-}
-local DEFAULT_REFRESH_SEC = 60
 
 -- Ignore a forced refresh of a source that was fetched less than this long ago.
 local MANUAL_MIN_GAP_SEC = 10
@@ -79,7 +74,7 @@ local state = {
 }
 
 -- User choices, persisted by storage.lua: auto-refresh interval and chart timeframe.
-local prefs = {refresh_sec = DEFAULT_REFRESH_SEC, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
+local prefs = {refresh_sec = Refresh.default, chart_tf = Market.TIMEFRAMES[1], chart_asset = "BTCUSDT",
   assets = {"BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"}}
 local selecting, asset_page, pending_assets = nil, 1, {}
 -- The news reader page: nil, or {scroll = pixels from the top}. Like the asset picker it covers the dashboard.
@@ -137,6 +132,53 @@ local function invalidate()
   if C then pcall(function() C:invalidate() end) end
 end
 
+-- Re-evaluate even when ticks are disabled, so charging can resume automatic updates.
+local effective_sec, battery, last_clock
+local schedule_ticker
+local function release_if_idle()
+  if not Api.busy() and (effective_sec == 0 or effective_sec > 300) then Api.release_wifi(C) end
+end
+
+local function sync_power()
+  battery = Power.read(C)
+  local sec = Power.interval(prefs.refresh_sec, battery)
+  if sec == effective_sec then return false end
+  local was_paused = effective_sec == 0
+  effective_sec = sec
+  if was_paused ~= (sec == 0) then schedule_ticker() end
+  pcall(function() C:set_tick(sec * 1000) end)
+  release_if_idle()
+  return true
+end
+
+local function network_idle()
+  release_if_idle()
+  if not selecting and not reading then invalidate() end
+end
+
+-- Re-read wall time at each minute boundary so slow callbacks do not accumulate drift.
+local minute_timer
+local function stop_clock()
+  if minute_timer then pcall(function() minute_timer:cancel() end) end
+  minute_timer = nil
+end
+
+local function schedule_clock()
+  stop_clock()
+  pcall(function()
+    local t = C.clock:now()
+    local second = tonumber(t.second) or (tonumber(t.epoch_sec) or 0) % 60
+    minute_timer = C:after((60 - second % 60) * 1000, function()
+      minute_timer = nil
+      local changed = sync_power()
+      if not selecting and not reading and not Api.busy() and (changed or clock_text() ~= last_clock) then
+        invalidate()
+      end
+      schedule_clock()
+    end)
+  end)
+end
+
 -- Local time zone offset in seconds, from the device clock; 0 when unavailable.
 local function news_offset()
   local ok, t = pcall(function() return C.clock:now() end)
@@ -153,8 +195,6 @@ end
 -- timer keeps running while a modal page is open, it just draws nothing then.
 local TICKER_CYCLE_SEC, TICKER_MAX_ITEMS = 60, 5
 local ticker = {items = {}, plan = {k = 0, steps = {}}, idx = 1, timer = nil, sig = ""}
-local schedule_ticker
-
 local function ticker_step()
   return ticker.plan.steps[ticker.idx]
 end
@@ -188,7 +228,7 @@ end
 schedule_ticker = function()
   stop_ticker()
   local step = ticker_step()
-  if not step or prefs.refresh_sec <= 0 then return end
+  if not step or effective_sec == 0 then return end
   pcall(function() ticker.timer = C:after(math.floor(step.sec * 1000 + 0.5), advance_ticker) end)
 end
 
@@ -411,27 +451,11 @@ local function refresh_all()
   Api.batch(C, enqueue_all)
 end
 
-local function refresh_option()
-  for i, opt in ipairs(REFRESH_OPTIONS) do
-    if opt.sec == prefs.refresh_sec then return i, opt end
-  end
-  return 2, REFRESH_OPTIONS[2]
-end
-
--- Apply the chosen interval to the host tick (0 stops it).
-local function apply_tick()
-  local _, opt = refresh_option()
-  pcall(function() C:set_tick(opt.sec * 1000) end)
-end
-
--- Footer button: manual -> 1 min -> 5 min -> manual ...
 local function cycle_refresh()
-  local i = refresh_option()
-  prefs.refresh_sec = REFRESH_OPTIONS[i % #REFRESH_OPTIONS + 1].sec
+  prefs.refresh_sec = Refresh.next(prefs.refresh_sec)
   Storage.save_prefs(C, prefs)
-  apply_tick()
-  if prefs.refresh_sec <= 0 then ticker.idx = 1 end   -- manual: the line rests on the newest headline
-  schedule_ticker()
+  sync_power()
+  if prefs.refresh_sec <= 0 then ticker.idx = 1 end
 end
 
 -- Footer tabs: show another chart timeframe, fetching it when it is missing or stale.
@@ -623,10 +647,10 @@ local function activate_target(hit)
   end
 end
 
--- First failure message among the sources the scheduler runs, for the bottom line.
-local function first_error()
+-- Keep secondary failures visible without replacing the price timestamp.
+local function secondary_error()
   for _, name in ipairs(active_sources()) do
-    if state.src[name].error then return state.src[name].error end
+    if name ~= "market" and state.src[name].error then return state.src[name].error end
   end
 end
 
@@ -636,10 +660,15 @@ local function build_view()
   local show_xmr = false
   for _, symbol in ipairs(prefs.assets) do if symbol == Market.XMR_SYMBOL then show_xmr = true end end
   return {
-    lock_label = lock_selected() and "LOCK OFF" or "LOCK ON",
-    refresh_label = select(2, refresh_option()).label,
-    error = state.status or first_error(),
+    lock_selected = lock_selected(),
+    refresh_label = Refresh.label(prefs.refresh_sec),
+    error = state.status,
+    freshness = Freshness.line(src.market, now_sec(), {
+      requested = prefs.refresh_sec, interval = effective_sec,
+      failed = src.market.error, offline = not C.net, warning = secondary_error(),
+    }),
     clock = clock_text(),
+    battery = battery,
     chart_tf = prefs.chart_tf,
     ticker = ticker_view(),
     reader = reading and {items = reader_layout().items, scroll = reading.scroll, layout = reader_layout().layout} or nil,
@@ -665,6 +694,7 @@ end
 function on_load(c)
   C = c
   local ok, err = pcall(function()
+    pcall(BatteryTest.interrupt, C)
     Storage.load_cache(C, state)
     local saved = Storage.load_prefs(C)
     if Market.asset(saved.chart_asset) then prefs.chart_asset = saved.chart_asset end
@@ -673,13 +703,15 @@ function on_load(c)
         if Market.asset(saved.assets[i]) then prefs.assets[i] = saved.assets[i] end
       end
     end
-    if tonumber(saved.refresh_sec) then prefs.refresh_sec = tonumber(saved.refresh_sec) end
     for _, tf in ipairs(Market.TIMEFRAMES) do
       if saved.chart_tf == tf then prefs.chart_tf = tf end
     end
-    apply_tick()
-    Api.hold_wifi(C)
-    refresh_due()
+    prefs.refresh_sec = Refresh.read(saved)
+    effective_sec, last_clock = nil, nil
+    Api.on_idle(network_idle)
+    sync_power()
+    schedule_clock()
+    if effective_sec > 0 then refresh_due() end
     rebuild_ticker()   -- cached headlines roll until fresh ones arrive
   end)
   if not ok then state.status = "Startup: " .. tostring(err) end
@@ -687,6 +719,12 @@ end
 
 -- Host hook: periodic tick (period set by C:set_tick). Never called in manual mode.
 function on_tick(c, dt)
+  local previous = effective_sec
+  if sync_power() and (effective_sec == 0 or effective_sec > previous) then
+    invalidate()
+    return
+  end
+  if effective_sec == 0 then return end
   state.status = nil
   rebuild_ticker()   -- also moves the cycle on at midnight
   local ok, err = pcall(refresh_due)
@@ -697,7 +735,12 @@ end
 function on_draw(c, g)
   if not g then return end
   local fonts = C and C.fonts
-  local ok, err = pcall(function() Renderer.draw(g, fonts, state, build_view()) end)
+  local ok, err = pcall(function()
+    sync_power()
+    local view = build_view()
+    Renderer.draw(g, fonts, state, view)
+    last_clock = view.clock
+  end)
   if not ok then pcall(Renderer.draw_error, g, fonts, err) end
 end
 
@@ -718,6 +761,7 @@ function on_input(c, ev)
     end
     if ev.type == "pointer" and ev.phase == "up" then
       redraw = true
+      local had_focus = focus ~= nil
       focus = nil
       last_picker_press = nil
       local x, y = tonumber(ev.x) or 0, tonumber(ev.y) or 0
@@ -739,7 +783,7 @@ function on_input(c, ev)
         return
       end
       local hit = Renderer.hit_test(x, y)
-      redraw = hit ~= "refresh"
+      redraw = had_focus or (hit ~= nil and hit ~= "refresh")
       activate_target(hit)
     elseif ev.type == "key" then
       local key = ev.key
@@ -777,6 +821,8 @@ end
 
 -- Host hook: app closing. Stop the ticker and stop holding Wi-Fi up.
 function on_leave()
+  stop_clock()
+  Api.on_idle(nil)
   stop_ticker()
   Api.release_wifi(C)
 end
