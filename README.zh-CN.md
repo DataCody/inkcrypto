@@ -1,8 +1,8 @@
-# InkCrypto v0.1.13
+# InkCrypto v0.1.17
 
 把 **Xteink X4 Pro** 变成墨水屏行情看板。自选四个币种，查看 K 线、市场情绪和今日新闻。锁屏后，行情仍可按你选择的间隔更新。
 
-**[下载安装包 inkcrypto-0.1.13.xtapp](https://github.com/DataCody/inkcrypto/releases/download/v0.1.13/inkcrypto-0.1.13.xtapp)** · [发布说明](https://github.com/DataCody/inkcrypto/releases/tag/v0.1.13) · [English](README.md)
+**[下载安装包 inkcrypto-0.1.17.xtapp](https://github.com/DataCody/inkcrypto/releases/download/v0.1.17/inkcrypto-0.1.17.xtapp)** · [发布说明](https://github.com/DataCody/inkcrypto/releases/tag/v0.1.17) · [English](README.md)
 
 | 行情看板 | 休眠锁屏 |
 | :---: | :---: |
@@ -45,6 +45,7 @@
 | 今天的头条与摘要（市值栏下方轮播，点击进入阅读页） | CoinDesk / The Block RSS | 前台 15 分钟，锁屏 30 分钟 |
 
 - **新鲜度**：底部 `Refreshed at` 显示 Binance 币价最近一次成功获取时间。请求失败或超过实际刷新间隔至少 1 分钟时，显示缓存币价距今多久。XMR、全市场指标与图表各有独立的更新周期。
+- **锁屏断网恢复** 以最近一次成功更新币价的时间为准。比如 10:00 更新成功、10:05 请求失败，11:00 起首次唤醒时会再试一次。时钟仍按 AUTO 更新。此后币价每过一小时只请求一次，错过多个小时也不补发。恢复后，下一轮正常更新其他到期数据。首次安装还没有报价时，重试间隔为一小时。前台仍可手动刷新。
 - **低电量保护**：未充电时，10% 至 19% 的自动刷新间隔至少为 30 分钟，低于 10% 暂停自动联网，仍可点 REFRESH。充电或电量恢复后，下次检查时恢复用户选择。前台每分钟检查，锁屏在唤醒时检查。详见[真机续航测试](docs/battery/README.md)。
 - **手动刷新** 选择 MANUAL 后前台和锁屏均停止自动联网。锁屏每小时唤醒一次显示缓存。在前台点 REFRESH 或未选中控件时按 OK 即可刷新。10 秒内不会重复请求同一来源。
 - **锁屏** 在系统允许联网时更新 Binance 币价和到期的全市场指标、恐惧贪婪指数与新闻。K 线、走势和 XMR 价格沿用前台缓存。低电量或 Wi-Fi 连续失败时，固件可能暂停联网。

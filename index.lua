@@ -53,7 +53,7 @@ end
 -- `net:request` while one is in flight returns `nil, "busy"` and its callback never
 -- fires. So requests are queued here and started one after another.
 local queue = {}
-local inflight = false
+local inflight = nil
 local inflight_since = 0
 local STALE_SEC = 3 * TIMEOUT_MS / 1000   -- a request this old is presumed lost
 
@@ -81,17 +81,25 @@ function M.batch(C, fn)
 end
 
 function M.busy()
-  return inflight or #queue > 0
+  return inflight ~= nil or #queue > 0
+end
+
+-- A new lock wake supersedes all uncompleted work from an interrupted session.
+function M.begin_lock_session()
+  queue, inflight = {}, nil
+end
+
+-- Skip queued secondary sources after a failed lock-screen price probe.
+function M.discard_pending()
+  queue = {}
 end
 
 -- Perform one queued request. Its completion starts the next one.
 local function run(C, job)
-  local finished = false
   -- Repaint once when the serialized queue drains, including on errors.
   local function complete(data, err, body)
-    if finished then return end
-    finished = true
-    inflight = false
+    if inflight ~= job then return end
+    inflight = nil
     local ok, e = pcall(job.done, data, err, body)
     if not ok then pcall(job.done, nil, tostring(e)) end
     if M.busy() then
@@ -103,7 +111,8 @@ local function run(C, job)
   end
 
   local ok, req_err = pcall(function()
-    C.net:keep_wifi(WIFI_KEEP_MS)
+    -- Lock sessions can expose request without the foreground Wi-Fi lease API.
+    if not C.lock then pcall(function() C.net:keep_wifi(WIFI_KEEP_MS) end) end
     local handle, err = C.net:request({
       url = job.url,
       method = "GET",
@@ -116,6 +125,7 @@ local function run(C, job)
         end
         local code = tonumber(resp.status or resp.code)
         if code and (code < 200 or code >= 300) then return nil, "HTTP " .. tostring(code) end
+        if resp.ok == false then return nil, resp.err or "request failed" end
         if type(resp.body) ~= "string" then return nil, "empty response" end
         if job.text then return resp.body, nil, resp.body end
         local decoded = C.json:decode(resp.body)
@@ -137,9 +147,9 @@ end
 start_next = function(C)
   if batching or #queue == 0 then return end
   if inflight and epoch(C) - inflight_since < STALE_SEC then return end
-  inflight = true
+  inflight = table.remove(queue, 1)
   inflight_since = epoch(C)
-  run(C, table.remove(queue, 1))
+  run(C, inflight)
 end
 
 -- GET `url` and decode the body as JSON (or, with `text`, hand it back undecoded),

@@ -1,8 +1,8 @@
-# InkCrypto v0.1.13
+# InkCrypto v0.1.17
 
 Turn your **Xteink X4 Pro** into an e-ink market dashboard. Follow four assets, check candlestick charts and read today’s headlines. Keep prices on screen while the reader sleeps.
 
-**[Download inkcrypto-0.1.13.xtapp](https://github.com/DataCody/inkcrypto/releases/download/v0.1.13/inkcrypto-0.1.13.xtapp)** · [Release notes](https://github.com/DataCody/inkcrypto/releases/tag/v0.1.13) · [简体中文](README.zh-CN.md)
+**[Download inkcrypto-0.1.17.xtapp](https://github.com/DataCody/inkcrypto/releases/download/v0.1.17/inkcrypto-0.1.17.xtapp)** · [Release notes](https://github.com/DataCody/inkcrypto/releases/tag/v0.1.17) · [简体中文](README.zh-CN.md)
 
 | Dashboard | Lock screen |
 | :---: | :---: |
@@ -34,6 +34,7 @@ Tap a symbol to replace an asset or the headline below the market totals to open
 
 - **AUTO** cycles through 1 minute (default), 5, 15 and 30 minutes, 1 hour and MANUAL. The app saves your choice. In manual mode the lock screen wakes hourly to display cached data without network requests.
 - **Power saving** increases the minimum automatic interval to 30 minutes at 10–19% charge. Below 10%, automatic network updates pause. REFRESH still works. Charging restores the selected interval at the next power check. See the [device test protocol in Chinese](docs/battery/README.md).
+- **Lock-screen recovery** follows the age of the last successful price update. If prices updated at 10:00 and the 10:05 request failed, the next attempt is due at 11:00. The clock still follows AUTO. Each new hour of stale prices allows one price request, even if the reader missed several hours. Other sources resume on the next AUTO wake after recovery. Before the first successful quote, retries are one hour apart. You can always refresh manually in the app.
 - **Price age** appears when a Binance ticker request fails or the last success is at least a minute overdue. Global figures, XMR and charts have independent timestamps. Locked sessions update Binance prices and eligible global, sentiment and news data when the firmware permits. Charts, trends and XMR prices stay cached.
 - **Controls** let you use Up and Down to focus a control, then OK to activate it. Press OK without a selection to refresh. In the asset picker, double-press Up or Down to change pages. In the news reader, scroll with the side keys or swipe. BACK or OK closes the reader.
 - **Charts** show 48 hourly or daily candles in 1H and 1D views. The 1Y view groups 365 daily candles into seven-day periods. The dotted line on each watchlist trend marks the current price.
@@ -50,7 +51,7 @@ Tap a symbol to replace an asset or the headline below the market totals to open
 | Fear & Greed Index | Alternative.me | 1 hour |
 | Today's headlines and summaries | CoinDesk / The Block RSS | 15 minutes awake, 30 minutes locked |
 
-Each tick checks which sources are due; in manual mode, automatic ticks are disabled. Due requests run one at a time. A batch normally triggers one redraw. The firmware controls full-screen refreshes. When a request fails, the app retains available cached data and retries with exponential backoff, starting at one minute and capped at 15 minutes. Manual refresh bypasses normal intervals and backoff, subject to a 10-second per-source minimum and the news cooldown. Binance USDT prices are used as an approximation of USD. XMR watchlist data comes from CoinGecko while its chart uses Kraken XMR/USD, so prices may differ.
+Each tick checks which sources are due; in manual mode, automatic ticks are disabled. Due requests run one at a time. A batch normally triggers one redraw. The firmware controls full-screen refreshes. When a foreground request fails, the app retains available cached data and retries with exponential backoff, starting at one minute and capped at 15 minutes. Manual refresh bypasses normal intervals and backoff, subject to a 10-second per-source minimum and the news cooldown. Binance USDT prices are used as an approximation of USD. XMR watchlist data comes from CoinGecko while its chart uses Kraken XMR/USD, so prices may differ.
 
 ## Try it in the simulator
 
